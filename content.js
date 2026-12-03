@@ -3555,8 +3555,8 @@
           : ['(no cascade trace returned)'];
 
       const diagLines = [
-        '[SmartHover v5.0.0 Error Log]',
-        'Version: 5.0.0',
+        '[SmartHover v1.0.0 Error Log]',
+        'Version: 1.0.0',
         `Page URL: ${window.location.href}`,
         targetUrl ? `Selected Media URL: ${targetUrl}` : '',
         `frameId: ${resolvedFrameId}`,

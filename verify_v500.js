@@ -671,7 +671,7 @@ async function runTests() {
       const healthRes = await httpRequest(port, 'GET', '/health');
       assert.strictEqual(healthRes.status, 200);
       assert.strictEqual(healthRes.json.ok, true);
-      assert.strictEqual(healthRes.json.version, '5.0.0', 'Bridge /health must report version 5.0.0');
+      assert.strictEqual(healthRes.json.version, '1.0.0', 'Bridge /health must report version 1.0.0');
       assert.strictEqual(healthRes.json.hasIdempotentSegments, true);
       assert.strictEqual(healthRes.json.hasJobsApi, true);
       assert.strictEqual(healthRes.json.hasLogsApi, true);
@@ -1425,7 +1425,7 @@ async function runTests() {
         const r = await httpRequest(port, 'GET', '/health');
         assert.strictEqual(r.status, 200);
         assert.strictEqual(r.json.ok, true);
-        assert.strictEqual(r.json.version, '5.0.0');
+        assert.strictEqual(r.json.version, '1.0.0');
       }
       const avgMs = (Date.now() - t0) / 5;
       assert(avgMs < 15, `Cached /health must be instant (<15ms avg), got ${avgMs.toFixed(1)}ms`);

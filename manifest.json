@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "SmartHover Media Downloader",
-  "version": "5.0.0",
+  "version": "1.0.0",
   "description": "Nhận diện đa tầng và tải xuống hình ảnh, video, âm thanh, HLS/DASH và YouTube qua Local Companion Bridge trên Firefox Developer Edition.",
   "browser_specific_settings": {
     "gecko": {

@@ -27,7 +27,7 @@ const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
 
-const BRIDGE_VERSION = '5.0.0';
+const BRIDGE_VERSION = '1.0.0';
 const HOST = '127.0.0.1';
 const PORT = 17890;
 const MAX_BODY_BYTES = 256 * 1024; // Allow larger Cookie arrays for TikTok/course sites

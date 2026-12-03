@@ -31,7 +31,7 @@
 
 ```text
 smarthover-media-downloader/
-├── manifest.json                 # Firefox WebExtension Manifest (v5.0.0)
+├── manifest.json                 # Firefox WebExtension Manifest (v1.0.0)
 ├── background.js                 # Network sniffer, frame isolation, 4-Tier Cascade & Bridge coordinator
 ├── content.js                    # Smart Hit-Testing, Shadow DOM Mini Pill, Quality Picker & Alt+D
 ├── page-hook.js                  # Main-world fetch/XHR/MSE hook, React Fiber & API metadata extractor

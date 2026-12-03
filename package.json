@@ -1,6 +1,6 @@
 {
   "name": "smarthover-media-downloader",
-  "version": "5.0.0",
+  "version": "1.0.0",
   "description": "IDM-style Firefox media downloader with Smart Multi-Layer Video Hit-Testing, React Fiber & API binding, 4-Tier Download Cascade, and zero-dependency Local Companion Bridge (yt-dlp + FFmpeg).",
   "private": false,
   "license": "MIT",
