@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>SmartHover M3U8 Analyzer &amp; Downloader</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --surface: #1e293b;
+      --elevated: #0b1220;
+      --border: rgba(148, 163, 184, 0.22);
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --indigo: #6366f1;
+      --sky: #0ea5e9;
+      --green: #10b981;
+      --red: #ef4444;
+      --amber: #f59e0b;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, Arial, sans-serif;
+      font-size: 13.5px;
+      line-height: 1.45;
+      padding: 20px;
+    }
+    .wrap { max-width: 920px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
+    .header {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 14px 18px; border-radius: 12px; background: var(--elevated); border: 1px solid var(--border);
+    }
+    .brand { display: flex; align-items: center; gap: 10px; }
+    .brand img { width: 28px; height: 28px; border-radius: 7px; }
+    .brand h1 { font-size: 16px; font-weight: 700; }
+    .brand small { display: block; color: var(--muted); font-size: 12px; }
+    .card {
+      padding: 16px; border-radius: 12px; background: var(--surface); border: 1px solid var(--border);
+      display: flex; flex-direction: column; gap: 12px;
+    }
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .grid-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+    label { display: flex; flex-direction: column; gap: 5px; font-size: 12px; font-weight: 600; color: var(--muted); }
+    input, select {
+      height: 36px; padding: 0 10px; border-radius: 8px; border: 1px solid var(--border);
+      background: var(--elevated); color: var(--text); font-size: 13px; outline: none;
+    }
+    input:focus, select:focus { border-color: var(--indigo); }
+    .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      height: 36px; padding: 0 16px; border-radius: 8px; border: none;
+      font-size: 13px; font-weight: 600; cursor: pointer; color: #fff;
+      background: linear-gradient(135deg, var(--indigo), var(--sky));
+      transition: filter 120ms ease;
+    }
+    .btn:hover:not(:disabled) { filter: brightness(1.1); }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn-ghost { background: rgba(255,255,255,0.08); border: 1px solid var(--border); }
+    .btn-green { background: linear-gradient(135deg, #10b981, #059669); }
+    .notice {
+      padding: 10px 12px; border-radius: 8px; font-size: 12.5px;
+      background: rgba(14, 165, 233, 0.14); border: 1px solid rgba(56, 189, 248, 0.35); color: #bae6fd;
+    }
+    .notice.error { background: rgba(239, 68, 68, 0.14); border-color: rgba(239, 68, 68, 0.45); color: #fecaca; }
+    .notice.success { background: rgba(16, 185, 129, 0.14); border-color: rgba(16, 185, 129, 0.45); color: #a7f3d0; }
+    .hidden { display: none !important; }
+    .stats { display: flex; flex-wrap: wrap; gap: 8px; }
+    .pill {
+      padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
+      background: rgba(99, 102, 241, 0.18); border: 1px solid rgba(129, 140, 248, 0.35); color: #e0e7ff;
+    }
+    .pill.warn { background: rgba(245, 158, 11, 0.18); border-color: rgba(251, 191, 36, 0.4); color: #fde68a; }
+    .variant-list { display: flex; flex-direction: column; gap: 8px; }
+    .variant-item {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 10px 12px; border-radius: 8px; background: var(--elevated); border: 1px solid var(--border);
+    }
+    .progress-track { width: 100%; height: 10px; border-radius: 999px; background: var(--elevated); overflow: hidden; }
+    .progress-fill { height: 100%; width: 0%; background: linear-gradient(90deg, var(--indigo), var(--sky)); transition: width 160ms ease; }
+    .seg-preview {
+      max-height: 220px; overflow-y: auto; padding: 10px; border-radius: 8px;
+      background: var(--elevated); border: 1px solid var(--border);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; color: var(--muted);
+    }
+    .seg-preview div { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; padding: 2px 0; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header class="header">
+      <div class="brand">
+        <img src="icons/icon-32.png" alt="SmartHover">
+        <div>
+          <h1>SmartHover M3U8 Analyzer &amp; Downloader</h1>
+          <small>Phân tích Master/Media Playlist, chọn chất lượng, cắt khoảng phân đoạn, giải mã AES-128 &amp; ghép MP4 qua Local Bridge</small>
+        </div>
+      </div>
+      <span class="pill" id="bridgePill">Bridge: ...</span>
+    </header>
+
+    <section class="card">
+      <label>
+        URL Playlist M3U8
+        <input type="url" id="m3u8Url" placeholder="https://example.com/playlist.m3u8">
+      </label>
+      <div class="grid-2">
+        <label>
+          Tên tệp đầu ra
+          <input type="text" id="outTitle" placeholder="Bai_giang_01">
+        </label>
+        <label>
+          Referer (tự động lấy từ tab gốc)
+          <input type="text" id="reqReferer" placeholder="https://...">
+        </label>
+      </div>
+      <div class="row">
+        <button type="button" class="btn" id="parseBtn">Phân tích M3U8</button>
+        <span style="color: var(--muted); font-size: 12px;" id="metaHint">Hỗ trợ tự động dùng bộ header &amp; TLS thật của Firefox.</span>
+      </div>
+    </section>
+
+    <div class="notice hidden" id="statusBox"></div>
+
+    <!-- Master Playlist Variant Selector -->
+    <section class="card hidden" id="masterSection">
+      <h3>Master Playlist — Chọn độ phân giải muốn tải</h3>
+      <div class="variant-list" id="variantList"></div>
+    </section>
+
+    <!-- Media Playlist Controls -->
+    <section class="card hidden" id="mediaSection">
+      <div class="stats" id="mediaStats"></div>
+
+      <div class="grid-4">
+        <label>
+          Từ phân đoạn (#)
+          <input type="number" id="startIdx" min="1" value="1">
+        </label>
+        <label>
+          Đến phân đoạn (#)
+          <input type="number" id="endIdx" min="1" value="1">
+        </label>
+        <label>
+          Luồng tải song song
+          <select id="concurrency">
+            <option value="4">4 luồng</option>
+            <option value="6" selected>6 luồng (Khuyên dùng)</option>
+            <option value="8">8 luồng</option>
+            <option value="12">12 luồng (Nhanh)</option>
+          </select>
+        </label>
+        <label>
+          Key AES-128 tùy chọn (32 hex, bỏ trống = tự tải)
+          <input type="text" id="customKeyHex" placeholder="Ví dụ: a1b2c3... (tùy chọn)">
+        </label>
+      </div>
+
+      <div class="progress-track">
+        <div class="progress-fill" id="progressBar"></div>
+      </div>
+
+      <div class="row">
+        <button type="button" class="btn btn-green" id="downloadBtn">⬇ Tải &amp; Ghép MP4 (FFmpeg)</button>
+        <span id="progressText" style="color: var(--muted); font-size: 12.5px;"></span>
+      </div>
+
+      <div class="seg-preview" id="segPreview"></div>
+    </section>
+  </div>
+  <script src="m3u8.js"></script>
+</body>
+</html>

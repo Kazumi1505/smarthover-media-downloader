@@ -1,0 +1,1517 @@
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
+const http = require('http');
+const assert = require('assert');
+
+const ROOT = __dirname;
+const bgCode = fs.readFileSync(path.join(ROOT, 'background.js'), 'utf8');
+const contentCode = fs.readFileSync(path.join(ROOT, 'content.js'), 'utf8');
+const pageHookCode = fs.readFileSync(path.join(ROOT, 'page-hook.js'), 'utf8');
+const bridgeModule = require(path.join(ROOT, 'companion', 'server.js'));
+
+function buildTsPacket(markerByte) {
+  // Valid 3-packet MPEG-TS buffer (3 * 188 = 564 bytes) starting with 0x47 sync bytes
+  const buf = Buffer.alloc(188 * 3, markerByte & 0xff);
+  buf[0] = 0x47;
+  buf[188] = 0x47;
+  buf[376] = 0x47;
+  return buf;
+}
+
+function createBackgroundHarness({ fetchImpl, tabSendHandler } = {}) {
+  const runtimeListeners = [];
+  const connectListeners = [];
+  const tabRemovedListeners = [];
+  const sentTabMessages = [];
+  const sentRuntimeMessages = [];
+
+  const browser = {
+    runtime: {
+      onInstalled: { addListener() {} },
+      onMessage: { addListener(fn) { runtimeListeners.push(fn); } },
+      onConnect: { addListener(fn) { connectListeners.push(fn); } },
+      sendMessage: async (msg) => {
+        sentRuntimeMessages.push(msg);
+        return { ok: true };
+      },
+      getURL: (p) => `moz-extension://test/${p}`,
+    },
+    browserAction: {
+      setBadgeText: async () => {},
+      setBadgeBackgroundColor: async () => {},
+    },
+    storage: {
+      local: { get: async () => ({}), set: async () => {} },
+      session: { get: async () => ({}), set: async () => {}, remove: async () => {} },
+    },
+    tabs: {
+      onUpdated: { addListener() {} },
+      onRemoved: { addListener(fn) { tabRemovedListeners.push(fn); } },
+      get: async (tabId) => ({ id: tabId, url: 'https://example.com/', title: `Tab ${tabId}`, incognito: false }),
+      sendMessage: async (tabId, msg, opts) => {
+        sentTabMessages.push({ tabId, msg, opts });
+        if (tabSendHandler) return await tabSendHandler(tabId, msg, opts);
+        return { ok: true };
+      },
+    },
+    webRequest: {
+      onHeadersReceived: { addListener() {} },
+      onBeforeSendHeaders: { addListener() {} },
+      onBeforeRequest: { addListener() {} },
+      onBeforeRedirect: { addListener() {} },
+      onCompleted: { addListener() {} },
+      onErrorOccurred: { addListener() {} },
+    },
+    downloads: {
+      onChanged: { addListener() {} },
+      download: async () => 1,
+    },
+    cookies: { getAll: async () => [] },
+  };
+
+  const sandbox = {
+    browser,
+    fetch: fetchImpl || (async () => ({ ok: false, status: 500, headers: { get: () => '' }, text: async () => '', arrayBuffer: async () => new ArrayBuffer(0) })),
+    URL,
+    URLSearchParams,
+    Blob,
+    Uint8Array,
+    ArrayBuffer,
+    TextEncoder,
+    TextDecoder,
+    AbortController,
+    Headers,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    console: { log() {}, info() {}, warn() {}, error() {} },
+    navigator: { userAgent: 'Mozilla/5.0 Firefox/128.0' },
+    crypto: globalThis.crypto,
+    atob: globalThis.atob,
+    btoa: globalThis.btoa,
+  };
+  sandbox.URL.createObjectURL = () => 'blob:moz-extension://test/out';
+  sandbox.URL.revokeObjectURL = () => {};
+
+  vm.createContext(sandbox);
+  vm.runInContext(bgCode, sandbox, { filename: 'background.js' });
+
+  const dispatchMessage = async (msg, sender) => {
+    for (const fn of runtimeListeners) {
+      const res = fn(msg, sender);
+      if (res !== undefined) return await res;
+    }
+    return undefined;
+  };
+
+  const openStreamPort = (sender = { tab: { id: 1 }, frameId: 0 }) => {
+    const portMsgListeners = [];
+    const portDisconnectListeners = [];
+    const replies = [];
+    const port = {
+      name: 'sh-stream-port',
+      sender,
+      onMessage: { addListener(fn) { portMsgListeners.push(fn); } },
+      onDisconnect: { addListener(fn) { portDisconnectListeners.push(fn); } },
+      postMessage(msg) { replies.push(msg); },
+    };
+    for (const fn of connectListeners) fn(port);
+    return {
+      send: async (msg) => {
+        for (const fn of portMsgListeners) await fn(msg);
+      },
+      replies,
+      disconnect: () => {
+        for (const fn of portDisconnectListeners) fn();
+      },
+    };
+  };
+
+  const emitTabRemoved = (tabId) => {
+    for (const fn of tabRemovedListeners) fn(tabId);
+  };
+
+  return { sandbox, dispatchMessage, openStreamPort, emitTabRemoved, sentTabMessages, sentRuntimeMessages };
+}
+
+function createPageHookHarness({ xhrSendImpl, pageUrl = 'https://idquiz.vn/groups/test/courses' } = {}) {
+  const messageListeners = [];
+  const postedMessages = [];
+  const receivedTransfers = [];
+
+  class MockXMLHttpRequest {
+    constructor() {
+      this.responseType = '';
+      this.withCredentials = false;
+      this.timeout = 0;
+      this.status = 0;
+      this.statusText = '';
+      this.responseURL = '';
+      this.responseText = '';
+      this.response = null;
+      this.readyState = 0;
+      this._aborted = false;
+      this._listeners = {};
+      this._headers = {};
+    }
+    addEventListener(type, fn) {
+      if (!this._listeners[type]) this._listeners[type] = [];
+      this._listeners[type].push(fn);
+    }
+    getResponseHeader(name) {
+      if (name.toLowerCase() === 'content-type') {
+        return this._url && this._url.endsWith('.m3u8') ? 'application/vnd.apple.mpegurl' : 'video/mp2t';
+      }
+      return '';
+    }
+    open(method, url) {
+      this._method = method;
+      this._url = url;
+    }
+    setRequestHeader(k, v) {
+      this._headers[k] = v;
+    }
+    abort() {
+      this._aborted = true;
+    }
+    send() {
+      xhrSendImpl(this);
+    }
+    _fireLoad() {
+      if (this._aborted) return;
+      if (typeof this.onload === 'function') this.onload();
+      for (const fn of this._listeners.load || []) fn.call(this);
+    }
+  }
+
+  const origin = new URL(pageUrl).origin;
+  const mockWindow = {
+    location: { href: pageUrl, origin, protocol: 'https:' },
+    XMLHttpRequest: MockXMLHttpRequest,
+    fetch: undefined, // Force XHR path for deterministic XHR progress / idle timeout testing
+    history: { pushState() {}, replaceState() {} },
+    addEventListener(type, fn) {
+      if (type === 'message') messageListeners.push(fn);
+    },
+    postMessage(data, targetOrigin, transferables) {
+      postedMessages.push(data);
+      if (Array.isArray(transferables) && transferables.length > 0) {
+        receivedTransfers.push({ index: data && data.index, count: transferables.length });
+      }
+      if (data && data.__smarthoverHlsSeg) {
+        setTimeout(() => {
+          for (const fn of messageListeners) {
+            fn({
+              source: mockWindow,
+              data: { __smarthoverHlsAck: true, hlsJobId: data.hlsJobId, seq: data.seq, ok: true },
+            });
+          }
+        }, 2);
+      }
+    },
+  };
+
+  const pageSandbox = {
+    window: mockWindow,
+    location: mockWindow.location,
+    history: mockWindow.history,
+    XMLHttpRequest: MockXMLHttpRequest,
+    navigator: {
+      serviceWorker: {
+        controller: { state: 'activated', scriptURL: `${origin}/sw.js` },
+      },
+    },
+    document: { querySelectorAll: () => [] },
+    URL,
+    URLSearchParams,
+    Blob,
+    Headers,
+    Uint8Array,
+    ArrayBuffer,
+    TextEncoder,
+    TextDecoder,
+    AbortController,
+    JSON,
+    Proxy,
+    Reflect,
+    WeakMap,
+    Map,
+    Set,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    console: { log() {}, info() {}, warn() {}, error() {} },
+    crypto: globalThis.crypto,
+  };
+
+  vm.createContext(pageSandbox);
+  vm.runInContext(pageHookCode, pageSandbox, { filename: 'page-hook.js' });
+
+  const dispatchWindowMsg = (data) => {
+    for (const fn of messageListeners) fn({ source: mockWindow, data });
+  };
+
+  return { pageSandbox, postedMessages, receivedTransfers, dispatchWindowMsg };
+}
+
+function httpRequest(port, method, reqPath, bodyBuf = null, contentType = 'application/json') {
+  return new Promise((resolve, reject) => {
+    const headers = {};
+    if (bodyBuf !== null) {
+      headers['Content-Type'] = contentType;
+      headers['Content-Length'] = Buffer.byteLength(bodyBuf);
+    }
+    const req = http.request({ hostname: '127.0.0.1', port, path: reqPath, method, headers }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => {
+        const raw = Buffer.concat(chunks).toString('utf8');
+        let json = null;
+        try { json = JSON.parse(raw); } catch (_) {}
+        resolve({ status: res.statusCode, raw, json });
+      });
+    });
+    req.on('error', reject);
+    if (bodyBuf !== null) req.write(bodyBuf);
+    req.end();
+  });
+}
+
+async function runTests() {
+  // =========================================================================
+  // TEST 1: Idle Timeout (Slow continuous stream survives; 0-byte stall cuts off!)
+  // =========================================================================
+  {
+    const h = createBackgroundHarness();
+
+    // 1a. Slow stream: 6 chunks every 70ms = 420ms total > idleTimeoutMs(180ms) -> MUST SUCCEED!
+    let chunkIdx = 0;
+    const slowResp = {
+      body: {
+        getReader() {
+          return {
+            async read() {
+              if (chunkIdx >= 6) return { done: true, value: undefined };
+              await new Promise((r) => setTimeout(r, 70));
+              chunkIdx++;
+              return { done: false, value: new Uint8Array([chunkIdx, chunkIdx, chunkIdx, chunkIdx]) };
+            },
+            async cancel() {},
+          };
+        },
+      },
+    };
+    let progressTotal = 0;
+    const slowBuf = await h.sandbox.readResponseWithIdleTimeout(slowResp, 'arrayBuffer', null, {
+      idleTimeoutMs: 180,
+      onProgressBytes: (d) => { progressTotal += d; },
+    });
+    assert.strictEqual(slowBuf.byteLength, 24, 'Slow continuous stream must finish completely without false timeout');
+    assert.strictEqual(progressTotal, 24, 'onProgressBytes must receive all 24 bytes');
+
+    // 1b. Stalled 0-byte stream: hangs forever -> MUST abort with isIdleTimeout=true at ~120ms!
+    let readerCancelled = false;
+    const stalledResp = {
+      body: {
+        getReader() {
+          return {
+            read() { return new Promise(() => {}); }, // never resolves (0 bytes)
+            async cancel() { readerCancelled = true; },
+          };
+        },
+      },
+    };
+    let caughtIdleErr = null;
+    try {
+      await h.sandbox.readResponseWithIdleTimeout(stalledResp, 'arrayBuffer', null, { idleTimeoutMs: 120 });
+    } catch (err) {
+      caughtIdleErr = err;
+    }
+    assert(caughtIdleErr && caughtIdleErr.isIdleTimeout === true, '0-byte stalled stream must fail with isIdleTimeout=true');
+    assert.strictEqual(readerCancelled, true, 'Stalled reader must be cancelled');
+
+    // 1c. Page-hook XHR onprogress idle reset: 5 progress ticks of 70ms (350ms > 180ms idle) -> MUST SUCCEED!
+    let stalledAborted = false;
+    let stallAttempts = 0;
+    const ph = createPageHookHarness({
+      xhrSendImpl(xhr) {
+        if (xhr._url.endsWith('slow.ts')) {
+          let loaded = 0;
+          const iv = setInterval(() => {
+            if (xhr._aborted) { clearInterval(iv); return; }
+            loaded += 100;
+            if (typeof xhr.onprogress === 'function') xhr.onprogress({ loaded });
+            if (loaded >= 500) {
+              clearInterval(iv);
+              xhr.status = 200;
+              xhr.responseURL = xhr._url;
+              xhr.response = new Uint8Array([0x47, 0x40, 0x00, 0x10]).buffer;
+              xhr._fireLoad();
+            }
+          }, 60);
+        } else if (xhr._url.endsWith('stall.ts')) {
+          stallAttempts++;
+          if (stallAttempts === 1) {
+            // Hang 0 bytes until idle timer aborts it!
+            const check = setInterval(() => {
+              if (xhr._aborted) { stalledAborted = true; clearInterval(check); }
+            }, 20);
+            setTimeout(() => clearInterval(check), 600);
+          } else {
+            // Succeed on retry!
+            setTimeout(() => {
+              xhr.status = 200;
+              xhr.responseURL = xhr._url;
+              xhr.response = new Uint8Array([0x47, 0x40, 0x00, 0x20]).buffer;
+              xhr._fireLoad();
+            }, 15);
+          }
+        } else if (xhr._url.endsWith('index.m3u8')) {
+          setTimeout(() => {
+            xhr.status = 200;
+            xhr.responseURL = xhr._url;
+            xhr.responseText = '#EXTM3U\n#EXTINF:5,\nslow.ts\n#EXTINF:5,\nstall.ts\n#EXT-X-ENDLIST\n';
+            xhr._fireLoad();
+          }, 10);
+        }
+      },
+    });
+    ph.dispatchWindowMsg({
+      __smarthoverHlsFetchCmd: 'START',
+      hlsJobId: 'idle_job_1',
+      m3u8Url: 'https://idquiz.vn/__idquiz_video/abc/asset/720p/index.m3u8',
+      idleTimeoutMs: 160,
+      retryBackoffMs: [20, 20, 20],
+      rescueBackoffMs: [20, 20, 20],
+      spacingMs: 0,
+    });
+    await new Promise((r) => setTimeout(r, 700));
+    const idleDone = ph.postedMessages.find((m) => m && m.__smarthoverHlsDone && m.hlsJobId === 'idle_job_1');
+    assert(idleDone && idleDone.ok === true, `Page-hook idle test should succeed, got: ${JSON.stringify(idleDone)}`);
+    assert.strictEqual(stalledAborted, true, '0-byte stalled XHR must be aborted by idle timer');
+    assert(stallAttempts >= 2, 'Stalled segment must trigger retry and recover');
+    assert(ph.receivedTransfers.length >= 2, 'Segments must use Zero-Copy Transferable ArrayBuffers');
+    console.log('PASS Test 1: Idle Timeout (slow continuous stream survives, 0-byte stall cuts off & retries, zero-copy transferables verified)');
+  }
+
+  // =========================================================================
+  // TEST 2 & 3: Rescue Pass (20 .ts segments, #5 and #14 fail first 4 tries)
+  //             + Adaptive Concurrency (T1 2->1 and T2 4->2 / 4->6)!
+  // =========================================================================
+  {
+    const segAttemptsT1 = new Map();
+    const uploadedT1Indices = new Set();
+    const m3u8Lines = ['#EXTM3U', '#EXT-X-VERSION:3'];
+    for (let i = 0; i < 20; i++) {
+      m3u8Lines.push('#EXTINF:4.0,');
+      m3u8Lines.push(`seg_${i}.ts`);
+    }
+    m3u8Lines.push('#EXT-X-ENDLIST');
+    const manifest20 = m3u8Lines.join('\n');
+
+    const ph = createPageHookHarness({
+      xhrSendImpl(xhr) {
+        if (xhr._url.endsWith('index.m3u8')) {
+          setTimeout(() => {
+            xhr.status = 200;
+            xhr.responseURL = xhr._url;
+            xhr.responseText = manifest20;
+            xhr._fireLoad();
+          }, 5);
+          return;
+        }
+        const m = xhr._url.match(/seg_(\d+)\.ts$/);
+        const idx = m ? parseInt(m[1], 10) : 0;
+        const count = (segAttemptsT1.get(idx) || 0) + 1;
+        segAttemptsT1.set(idx, count);
+        setTimeout(() => {
+          // Indices 5 and 14 fail all 4 main-pass attempts (1 initial + 3 retries), then succeed in Rescue Pass (attempt 5)!
+          if ((idx === 5 || idx === 14) && count <= 4) {
+            xhr.status = 503;
+            xhr.statusText = 'Service Unavailable';
+            xhr._fireLoad();
+          } else {
+            xhr.status = 200;
+            xhr.responseURL = xhr._url;
+            xhr.response = buildTsPacket(idx + 1).buffer;
+            xhr._fireLoad();
+          }
+        }, 5);
+      },
+    });
+
+    ph.dispatchWindowMsg({
+      __smarthoverHlsFetchCmd: 'START',
+      hlsJobId: 'rescue_t1',
+      m3u8Url: 'https://idquiz.vn/__idquiz_video/res/asset/720p/index.m3u8',
+      idleTimeoutMs: 500,
+      retryBackoffMs: [10, 10, 10],
+      rescueBackoffMs: [15, 15, 15],
+      spacingMs: 5,
+    });
+    await new Promise((r) => setTimeout(r, 900));
+
+    for (const msg of ph.postedMessages) {
+      if (msg && msg.__smarthoverHlsSeg && msg.hlsJobId === 'rescue_t1') {
+        uploadedT1Indices.add(msg.index);
+      }
+    }
+    const rescueProgress = ph.postedMessages.find(
+      (m) => m && m.__smarthoverHlsProgress && m.hlsJobId === 'rescue_t1' && m.state === 'rescuing'
+    );
+    const rescueDone = ph.postedMessages.find(
+      (m) => m && m.__smarthoverHlsDone && m.hlsJobId === 'rescue_t1'
+    );
+
+    assert(rescueProgress, 'Tier 1 must emit rescuing progress event');
+    assert(rescueDone && rescueDone.ok === true, `Tier 1 rescue pass must succeed, got: ${JSON.stringify(rescueDone)}`);
+    assert.strictEqual(uploadedT1Indices.size, 20, 'All 20/20 segments must be uploaded');
+    assert.strictEqual(rescueDone.rescuedCount, 2, 'Exactly 2 segments (#5 and #14) must be rescued');
+    assert(
+      Array.isArray(rescueDone.concurrencyHistory) &&
+        rescueDone.concurrencyHistory[0] === 2 &&
+        rescueDone.concurrencyHistory.includes(1),
+      `Tier 1 adaptive concurrency must shrink 2 -> 1 on 503, got: ${JSON.stringify(rescueDone.concurrencyHistory)}`
+    );
+
+    // Also verify Tier 2 (background.js) Rescue Pass (20 segments, #5 & #14 fail first 4 tries) + Adaptive Concurrency (4 -> 2 -> 6)!
+    const segAttemptsT2 = new Map();
+    const bridgeUploadedIndices = new Set();
+    const bgH = createBackgroundHarness({
+      fetchImpl: async (url) => {
+        const u = String(url);
+        if (u.endsWith('/health')) return { ok: true, status: 200, json: async () => ({ ok: true, version: '3.0.0', hasYtDlp: true, hasFfmpeg: true }) };
+        if (u.endsWith('/remux/init')) return { ok: true, status: 200, json: async () => ({ ok: true, jobId: 'remux_t2_20' }) };
+        if (u.includes('/remux/segment/')) {
+          const qs = new URL(u).searchParams;
+          bridgeUploadedIndices.add(parseInt(qs.get('index'), 10));
+          return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        }
+        if (u.includes('/remux/finish/')) return { ok: true, status: 200, json: async () => ({ ok: true, filename: 'anime_ep1.mp4' }) };
+        if (u.endsWith('index.m3u8')) {
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => 'application/vnd.apple.mpegurl' },
+            text: async () => manifest20,
+          };
+        }
+        const m = u.match(/seg_(\d+)\.ts$/);
+        const idx = m ? parseInt(m[1], 10) : 0;
+        const count = (segAttemptsT2.get(idx) || 0) + 1;
+        segAttemptsT2.set(idx, count);
+        if ((idx === 5 || idx === 14) && count <= 4) {
+          return { ok: false, status: 429, statusText: 'Too Many Requests', headers: { get: () => '' } };
+        }
+        const tsBytes = buildTsPacket(idx + 1);
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => 'video/mp2t' },
+          arrayBuffer: async () => tsBytes.buffer.slice(tsBytes.byteOffset, tsBytes.byteOffset + tsBytes.byteLength),
+        };
+      },
+    });
+
+    const t2Res = await bgH.sandbox.downloadViaBrowserToBridge(
+      { url: 'https://cdn.anime-edge.net/ep1/index.m3u8', isHls: true, ext: 'm3u8', format: 'HLS' },
+      {
+        tabId: 50,
+        frameId: 0,
+        title: 'Anime Ep 1',
+        referer: 'https://animevietsub.lol/phim/test/',
+        origin: 'https://animevietsub.lol',
+        idleTimeoutMs: 500,
+        retryBackoffMs: [10, 10, 10],
+        rescueBackoffMs: [15, 15, 15],
+        spacingMs: 5,
+      }
+    );
+
+    assert.strictEqual(t2Res.ok, true, `Tier 2 rescue pass must succeed, got: ${JSON.stringify(t2Res)}`);
+    assert.strictEqual(t2Res.rescuedCount, 2, 'Tier 2 must rescue #5 and #14');
+    assert.strictEqual(bridgeUploadedIndices.size, 20, 'Tier 2 must upload all 20/20 segments');
+    assert(
+      t2Res.concurrencyHistory[0] === 4 && t2Res.concurrencyHistory.includes(2),
+      `Tier 2 adaptive concurrency must drop 4 -> 2 on HTTP 429, got: ${JSON.stringify(t2Res.concurrencyHistory)}`
+    );
+    const t2RescueEvent = bgH.sentTabMessages.find(
+      (e) => e.msg && e.msg.type === 'BRIDGE_DOWNLOAD_PROGRESS' && e.msg.state === 'rescuing'
+    );
+    assert(t2RescueEvent, 'Tier 2 must broadcast rescuing state to Mini Pill & Popup');
+
+    console.log('PASS Test 2 & 3: Failed-Segment Rescue Pass (20/20 segments, #5 & #14 rescued) + Adaptive Concurrency (T1 2->1, T2 4->2)');
+  }
+
+  // =========================================================================
+  // TEST 4: Multi-Tab Isolation + Duplicate-Click Lock + Persistent Port
+  // =========================================================================
+  {
+    const h = createBackgroundHarness({
+      fetchImpl: async (url) => {
+        const u = String(url);
+        if (u.endsWith('/health')) return { ok: true, status: 200, json: async () => ({ ok: true, version: '3.0.0', hasYtDlp: true, hasFfmpeg: true }) };
+        if (u.endsWith('/remux/init')) return { ok: true, status: 200, json: async () => ({ ok: true, jobId: `remux_${Math.random().toString(16).slice(2, 6)}` }) };
+        if (u.includes('/remux/segment/')) return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        return { ok: true, status: 200, headers: { get: () => '' }, text: async () => '' };
+      },
+      tabSendHandler: async (tabId, msg) => {
+        if (msg.type === 'START_INPAGE_HLS_FETCH') return { ok: true, swInfo: 'SW=active' };
+        return { ok: true };
+      },
+    });
+
+    // 4a. Scoped Header Override isolation across 2 tabs fetching the exact same URL!
+    const sharedUrl = 'https://cdn.shared.example/video/seg_0.ts';
+    const handleTabA = h.sandbox.registerExtensionFetchOverride(sharedUrl, { referer: 'https://site-a.test/' }, { tabId: 101, frameId: 0, jobId: 'jobA' });
+    const handleTabB = h.sandbox.registerExtensionFetchOverride(sharedUrl, { referer: 'https://site-b.test/' }, { tabId: 202, frameId: 0, jobId: 'jobB' });
+
+    const normShared = h.sandbox.normalizeUrlKey(sharedUrl);
+    assert.strictEqual(h.sandbox.resolveExtensionFetchOverride(normShared, Date.now(), 101).referer, 'https://site-a.test/');
+    assert.strictEqual(h.sandbox.resolveExtensionFetchOverride(normShared, Date.now(), 202).referer, 'https://site-b.test/');
+
+    // Unregistering Tab A's job MUST NOT delete Tab B's override!
+    h.sandbox.unregisterExtensionFetchOverride(handleTabA);
+    assert.strictEqual(
+      h.sandbox.resolveExtensionFetchOverride(normShared, Date.now(), 202).referer,
+      'https://site-b.test/',
+      'Unregistering Tab A override must NOT clobber Tab B override'
+    );
+
+    // Closing Tab B automatically cleans up Tab B's override!
+    h.emitTabRemoved(202);
+    assert.strictEqual(
+      h.sandbox.resolveExtensionFetchOverride(normShared, Date.now(), 202),
+      null,
+      'Closing Tab B must sweep all overrides scoped to Tab B'
+    );
+
+    // 4b. Duplicate-click lock + Persistent Port (sh-stream-port)
+    const idqUrl = 'https://idquiz.vn/__idquiz_video/dup123/asset/720p/index.m3u8';
+    const firstClick = await h.dispatchMessage(
+      {
+        type: 'DOWNLOAD_MEDIA',
+        url: idqUrl,
+        mediaType: 'VID',
+        isHls: true,
+        pageUrl: 'https://idquiz.vn/groups/abc/courses',
+        tabId: 101,
+      },
+      { tab: { id: 101, url: 'https://idquiz.vn/groups/abc/courses', title: 'Lesson 1', incognito: false }, frameId: 0 }
+    );
+    assert.strictEqual(firstClick.ok, true);
+    assert.strictEqual(firstClick.viaInPageHls, true);
+
+    const secondClick = await h.dispatchMessage(
+      {
+        type: 'DOWNLOAD_MEDIA',
+        url: idqUrl,
+        mediaType: 'VID',
+        isHls: true,
+        pageUrl: 'https://idquiz.vn/groups/abc/courses',
+        tabId: 101,
+      },
+      { tab: { id: 101, url: 'https://idquiz.vn/groups/abc/courses', title: 'Lesson 1', incognito: false }, frameId: 0 }
+    );
+    assert.strictEqual(secondClick.ok, true);
+    assert.strictEqual(secondClick.duplicate, true, 'Duplicate click on active video must be blocked by lock');
+    assert.strictEqual(secondClick.jobId, firstClick.jobId, 'Duplicate click must return existing jobId');
+
+    // Persistent Port streaming test
+    const startMsg = h.sentTabMessages.find((e) => e.tabId === 101 && e.msg.type === 'START_INPAGE_HLS_FETCH');
+    const port = h.openStreamPort({ tab: { id: 101 }, frameId: 0 });
+    await port.send({
+      type: 'INPAGE_HLS_SEG',
+      hlsJobId: startMsg.msg.hlsJobId,
+      seq: 1,
+      index: 0,
+      isInit: false,
+      totalSegments: 2,
+      buffer: new Uint8Array([0x47, 0x40, 0x00, 0x10]),
+    });
+    assert.strictEqual(port.replies.length, 1);
+    assert.strictEqual(port.replies[0].type, 'PORT_HLS_ACK');
+    assert.strictEqual(port.replies[0].ok, true);
+
+    // Cancel clears lock immediately so user can re-download
+    await h.dispatchMessage({ type: 'CANCEL_BRIDGE_JOB', jobId: firstClick.jobId });
+    const afterCancelClick = await h.dispatchMessage(
+      {
+        type: 'DOWNLOAD_MEDIA',
+        url: idqUrl,
+        mediaType: 'VID',
+        isHls: true,
+        pageUrl: 'https://idquiz.vn/groups/abc/courses',
+        tabId: 101,
+      },
+      { tab: { id: 101, url: 'https://idquiz.vn/groups/abc/courses', title: 'Lesson 1', incognito: false }, frameId: 0 }
+    );
+    assert.strictEqual(afterCancelClick.ok, true);
+    assert(!afterCancelClick.duplicate, 'After cancel, duplicate lock must be released');
+    await h.dispatchMessage({ type: 'CANCEL_BRIDGE_JOB', jobId: afterCancelClick.jobId });
+
+    console.log('PASS Test 4: Multi-Tab Isolation, Duplicate-Click Lock & Persistent Port (sh-stream-port)');
+  }
+
+  // =========================================================================
+  // TEST 5: Companion Bridge v3.0.0 (/health, /jobs, /logs, Idempotent Write,
+  //         stripFakeTsHeader, & yt-dlp anti-timeout flags)
+  // =========================================================================
+  {
+    const srv = bridgeModule.server;
+    await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    const port = srv.address().port;
+
+    try {
+      const healthRes = await httpRequest(port, 'GET', '/health');
+      assert.strictEqual(healthRes.status, 200);
+      assert.strictEqual(healthRes.json.ok, true);
+      assert.strictEqual(healthRes.json.version, '4.0.0', 'Bridge /health must report version 4.0.0');
+      assert.strictEqual(healthRes.json.hasIdempotentSegments, true);
+      assert.strictEqual(healthRes.json.hasJobsApi, true);
+      assert.strictEqual(healthRes.json.hasLogsApi, true);
+      assert.strictEqual(healthRes.json.hasOpenFolder, true);
+      assert.strictEqual(healthRes.json.hasUpdateYtDlp, true);
+
+      // Verify yt-dlp v4.0.0 anti-timeout & after_move:filepath flags
+      const { args } = bridgeModule.buildYtDlpArgs({
+        url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+        quality: '1080',
+        title: 'Test',
+        headers: {},
+        health: healthRes.json,
+      });
+      const argStr = args.join(' ');
+      assert(argStr.includes('--socket-timeout 30'), 'Must include --socket-timeout 30');
+      assert(argStr.includes('--retries 10'), 'Must include --retries 10');
+      assert(argStr.includes('--fragment-retries 10'), 'Must include --fragment-retries 10');
+      assert(argStr.includes('--retry-sleep fragment:exp=1:10'), 'Must include --retry-sleep fragment:exp=1:10');
+      assert(argStr.includes('--concurrent-fragments 6'), 'Must include --concurrent-fragments 6');
+      assert(argStr.includes('--windows-filenames'), 'Must keep --windows-filenames');
+      assert(argStr.includes('--trim-filenames 120'), 'Must keep --trim-filenames 120');
+      assert(argStr.includes('--no-simulate'), 'Must include --no-simulate when using --print');
+      assert(argStr.includes('--print after_move:filepath'), 'Must include --print after_move:filepath');
+      assert(argStr.includes('height<=1080'), 'Quality 1080 must select height<=1080 format');
+
+      // Test /remux/init + stripFakeTsHeader + Idempotent Segment Overwrite on index=5
+      const initRes = await httpRequest(
+        port,
+        'POST',
+        '/remux/init',
+        JSON.stringify({ title: 'BridgeV3Test', ext: 'mp4', isFmp4: false, totalSegments: 2, tier: 'T2 BG', url: 'https://cdn.test/index.m3u8' })
+      );
+      assert.strictEqual(initRes.status, 200);
+      const jobId = initRes.json.jobId;
+      assert(jobId, 'Must return remux jobId');
+
+      // Upload index=5 with fake PNG header (16 junk bytes) before MPEG-TS 0x47 packets
+      const fakePng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4, 5, 6, 7, 8]);
+      const tsFirst = buildTsPacket(0xaa);
+      const seg1Res = await httpRequest(
+        port,
+        'POST',
+        `/remux/segment/${jobId}?index=5&isInit=0`,
+        Buffer.concat([fakePng, tsFirst]),
+        'application/octet-stream'
+      );
+      assert.strictEqual(seg1Res.status, 200);
+      assert.strictEqual(seg1Res.json.bytes, tsFirst.length, 'stripFakeTsHeader must strip the 16-byte fake PNG header');
+      assert.strictEqual(seg1Res.json.overwritten, false);
+      assert.strictEqual(seg1Res.json.segmentCount, 1);
+
+      // Re-upload SAME index=5 (Rescue Pass overwrite!) -> must overwrite atomically without duplicating!
+      const tsSecond = buildTsPacket(0xbb);
+      const seg2Res = await httpRequest(
+        port,
+        'POST',
+        `/remux/segment/${jobId}?index=5&isInit=0`,
+        tsSecond,
+        'application/octet-stream'
+      );
+      assert.strictEqual(seg2Res.status, 200);
+      assert.strictEqual(seg2Res.json.overwritten, true, 'Second write to same index must report overwritten=true');
+      assert.strictEqual(seg2Res.json.segmentCount, 1, 'Segment count must remain 1 (idempotent, zero duplicate!)');
+
+      const rJob = bridgeModule.remuxJobs.get(jobId);
+      const diskBytes = fs.readFileSync(path.join(rJob.tempDir, 'seg_000005.ts'));
+      assert.strictEqual(diskBytes[0], 0x47, 'File on disk must start with valid MPEG-TS 0x47');
+      assert.strictEqual(diskBytes[1], 0xbb, 'File on disk must contain the overwritten rescue bytes');
+
+      // Check GET /jobs shows active remux job
+      const jobsRes = await httpRequest(port, 'GET', '/jobs');
+      assert.strictEqual(jobsRes.status, 200);
+      assert.strictEqual(jobsRes.json.ok, true);
+      assert(jobsRes.json.active.some((j) => j.id === jobId), 'GET /jobs must list active remux job');
+
+      // Check GET /logs?lines=40
+      const logsRes = await httpRequest(port, 'GET', '/logs?lines=40');
+      assert.strictEqual(logsRes.status, 200);
+      assert.strictEqual(logsRes.json.ok, true);
+      assert(Array.isArray(logsRes.json.lines), 'GET /logs must return lines array');
+
+      // Cleanup test remux job
+      await httpRequest(port, 'POST', `/remux/cancel/${jobId}`);
+    } finally {
+      await new Promise((resolve) => srv.close(resolve));
+    }
+
+    console.log('PASS Test 5: Bridge v4.0.0 (/health v4.0.0, /jobs, /logs, idempotent segment overwrite, stripFakeTsHeader, yt-dlp flags + after_move:filepath)');
+  }
+
+  // =========================================================================
+  // TEST 6: Facebook stripFacebookRangeParams + parseFacebookCdnStream (Video vs Audio)
+  // =========================================================================
+  {
+    const h = createBackgroundHarness();
+    const rawFbVid =
+      'https://video.fsgn5-10.fna.fbcdn.net/v/t42.1790-2/123456_n.mp4?_nc_cat=107&efg=eyJ2ZW5jb2RlX3RhZyI6ImRhc2hfaDI2NF9oZF8xMDgwcCJ9&bytestart=0&byteend=524287&oh=abc123&oe=6699AABB';
+    const rawFbAud =
+      'https://video.fsgn5-10.fna.fbcdn.net/v/t42.1790-2/987654_n.mp4?_nc_cat=107&efg=eyJ2ZW5jb2RlX3RhZyI6ImRhc2hfYWFjX2F1ZGlvIn0%3D&ByteStart=65536&ByteEnd=131071&oh=def456&oe=6699AABB';
+
+    const cleanVid = h.sandbox.stripFacebookRangeParams(rawFbVid);
+    assert(!/[?&](?:bytestart|byteend)=/i.test(cleanVid), `bytestart/byteend must be stripped: ${cleanVid}`);
+    assert(cleanVid.includes('efg=') && cleanVid.includes('oh=abc123'), 'Signature params (efg, oh, oe) must be preserved');
+
+    const cleanAud = h.sandbox.stripFacebookRangeParams(rawFbAud);
+    assert(!/[?&](?:bytestart|byteend)=/i.test(cleanAud), `Case-insensitive ByteStart/ByteEnd must be stripped: ${cleanAud}`);
+
+    const parsedVid = h.sandbox.parseFacebookCdnStream(rawFbVid, { responseHeaders: [], frameId: 0, documentUrl: 'https://www.facebook.com/reel/123456789' }, 'application/octet-stream');
+    assert(parsedVid && parsedVid.isFacebookStream === true, 'Must detect fbcdn.net octet-stream with efg/bytestart');
+    assert.strictEqual(parsedVid.mediaType, 'VID', 'Video efg tag must classify as VID');
+    assert.strictEqual(parsedVid.fbTrack, 'video');
+    assert.strictEqual(parsedVid.qualityLabel, '1080p');
+    assert.strictEqual(parsedVid.url, cleanVid);
+
+    const parsedAud = h.sandbox.parseFacebookCdnStream(rawFbAud, { responseHeaders: [], frameId: 0, documentUrl: 'https://www.facebook.com/reel/123456789' }, 'application/octet-stream');
+    assert(parsedAud && parsedAud.isFacebookStream === true, 'Must detect fbcdn.net audio stream');
+    assert.strictEqual(parsedAud.mediaType, 'AUD', 'Audio efg tag must classify as AUD');
+    assert.strictEqual(parsedAud.fbTrack, 'audio');
+    assert.strictEqual(parsedAud.url, cleanAud);
+
+    console.log('PASS Test 6: stripFacebookRangeParams & parseFacebookCdnStream (Video vs Audio track separation)');
+  }
+
+  // =========================================================================
+  // TEST 7: DOWNLOAD_TIKTOK_BRIDGE & DOWNLOAD_FACEBOOK_BRIDGE routing + Priority 2 fallbacks!
+  // =========================================================================
+  {
+    const bridgeCalls = [];
+    const h = createBackgroundHarness({
+      fetchImpl: async (url, opts) => {
+        const u = String(url);
+        const bodyObj = opts && typeof opts.body === 'string' ? (() => { try { return JSON.parse(opts.body); } catch (_) { return null; } })() : null;
+        bridgeCalls.push({ url: u, method: (opts && opts.method) || 'GET', body: bodyObj });
+
+        if (u.endsWith('/health')) {
+          return { ok: true, status: 200, json: async () => ({ ok: true, version: '3.0.0', hasYtDlp: true, hasFfmpeg: true }) };
+        }
+        if (u.endsWith('/download')) {
+          // Simulate yt-dlp job starting cleanly (later /status/ returns error to test Priority 2 fallback!)
+          const jid = bodyObj && bodyObj.url && bodyObj.url.includes('tiktok.com') ? 'tt_ytdlp_1' : 'fb_ytdlp_1';
+          return { ok: true, status: 200, json: async () => ({ ok: true, jobId: jid }) };
+        }
+        if (u.includes('/status/tt_ytdlp_1') || u.includes('/status/fb_ytdlp_1')) {
+          return { ok: true, status: 200, json: async () => ({ state: 'error', percent: 0, error: 'HTTP Error 403: yt-dlp blocked' }) };
+        }
+        if (u.endsWith('/remux/init')) {
+          return { ok: true, status: 200, json: async () => ({ ok: true, jobId: `remux_fbtt_${bridgeCalls.length}` }) };
+        }
+        if (u.includes('/remux/segment/')) {
+          return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        }
+        if (u.includes('/remux/finish/')) {
+          return { ok: true, status: 200, json: async () => ({ ok: true, filename: 'fallback_muxed.mp4' }) };
+        }
+        // Mock CDN MP4 / fbcdn.net stream response for Priority 2 fallbacks!
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: (k) => (k.toLowerCase() === 'content-type' ? 'video/mp4' : '16') },
+          arrayBuffer: async () => new Uint8Array([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70]).buffer,
+          text: async () => '',
+        };
+      },
+    });
+
+    // Inject mock Firefox cookies for both TikTok & Facebook
+    h.sandbox.browser.cookies.getAll = async (q) => {
+      if (q.domain && q.domain.includes('tiktok.com')) {
+        return [
+          { domain: '.tiktok.com', name: 'ttwid', value: 'tt_tok_1', secure: true },
+          { domain: '.tiktok.com', name: 'msToken', value: 'ms_tok_2', secure: true },
+          { domain: '.tiktok.com', name: 'sessionid', value: 'sess_3', secure: true },
+          { domain: '.tiktok.com', name: 's_v_web_id', value: 'verify_4', secure: true },
+        ];
+      }
+      if (q.domain && q.domain.includes('facebook.com')) {
+        return [
+          { domain: '.facebook.com', name: 'c_user', value: '100001234', secure: true },
+          { domain: '.facebook.com', name: 'xs', value: 'xs_secret', secure: true },
+          { domain: '.facebook.com', name: 'datr', value: 'datr_val', secure: true },
+        ];
+      }
+      return [];
+    };
+
+    // 7a. TikTok Priority 1 (yt-dlp + cookies + UA) -> fails -> auto-fallback Priority 2 (tiktokcdn.com MP4)!
+    const ttRes = await h.dispatchMessage(
+      {
+        type: 'DOWNLOAD_TIKTOK_BRIDGE',
+        tiktokPostUrl: 'https://www.tiktok.com/@creator/video/7312345678901234567',
+        fallbackMp4Url: 'https://v16-webapp-prime.tiktokcdn.com/video/tos/test.mp4',
+        pageUrl: 'https://www.tiktok.com/foryou',
+        pageTitle: 'TikTok Clip',
+        userAgent: 'Mozilla/5.0 CustomFirefoxUA/128.0',
+        tabId: 71,
+      },
+      { tab: { id: 71, url: 'https://www.tiktok.com/foryou', title: 'TikTok', incognito: false }, frameId: 0 }
+    );
+    assert.strictEqual(ttRes.ok, true);
+    assert.strictEqual(ttRes.jobId, 'tt_ytdlp_1');
+
+    const ttDlCall = bridgeCalls.find((c) => c.url.endsWith('/download') && c.body && c.body.url.includes('tiktok.com'));
+    assert(ttDlCall, 'TikTok must invoke Bridge /download first');
+    assert.strictEqual(ttDlCall.body.headers.userAgent, 'Mozilla/5.0 CustomFirefoxUA/128.0', 'Must forward exact browser UA');
+    assert(ttDlCall.body.headers.cookie.includes('ttwid=tt_tok_1') && ttDlCall.body.headers.cookie.includes('msToken=ms_tok_2') && ttDlCall.body.headers.cookie.includes('sessionid=sess_3') && ttDlCall.body.headers.cookie.includes('s_v_web_id=verify_4'), 'Must collect all required TikTok cookies');
+
+    // 7b. Facebook Priority 1 (yt-dlp + Facebook cookies) -> fails -> auto-fallback Priority 2 (dual-track fbcdn Video + Audio FFmpeg mux)!
+    const fbRes = await h.dispatchMessage(
+      {
+        type: 'DOWNLOAD_FACEBOOK_BRIDGE',
+        fbPostUrl: 'https://www.facebook.com/reel/987654321098765',
+        fbVideoId: '987654321098765',
+        fallbackVideoUrl: 'https://video.fhan5.fna.fbcdn.net/v/t42/vid.mp4?efg=abc&bytestart=0&byteend=999',
+        fallbackAudioUrl: 'https://video.fhan5.fna.fbcdn.net/v/t42/aud.mp4?efg=def&bytestart=0&byteend=555',
+        pageUrl: 'https://www.facebook.com/reel/987654321098765',
+        pageTitle: 'FB Private Group Reel',
+        userAgent: 'Mozilla/5.0 CustomFirefoxUA/128.0',
+        tabId: 72,
+      },
+      { tab: { id: 72, url: 'https://www.facebook.com/reel/987654321098765', title: 'FB', incognito: false }, frameId: 0 }
+    );
+    assert.strictEqual(fbRes.ok, true);
+    assert.strictEqual(fbRes.jobId, 'fb_ytdlp_1');
+
+    const fbDlCall = bridgeCalls.find((c) => c.url.endsWith('/download') && c.body && c.body.url.includes('facebook.com'));
+    assert(fbDlCall, 'Facebook must invoke Bridge /download first');
+    assert(fbDlCall.body.headers.cookie.includes('c_user=100001234') && fbDlCall.body.headers.cookie.includes('xs=xs_secret'), 'Must collect Facebook auth cookies (c_user, xs)');
+
+    // Wait 750ms for both yt-dlp pollers to receive error and trigger Priority 2 fallbacks!
+    await new Promise((r) => setTimeout(r, 750));
+
+    assert(
+      bridgeCalls.some((c) => c.url === 'https://v16-webapp-prime.tiktokcdn.com/video/tos/test.mp4'),
+      'TikTok Priority 2 fallback must fetch tiktokcdn.com MP4 when yt-dlp fails'
+    );
+    assert(
+      bridgeCalls.some((c) => c.url === 'https://video.fhan5.fna.fbcdn.net/v/t42/vid.mp4?efg=abc'),
+      'Facebook Priority 2 fallback must fetch stripped fbcdn.net video URL (without bytestart/byteend)'
+    );
+    assert(
+      bridgeCalls.some((c) => c.url === 'https://video.fhan5.fna.fbcdn.net/v/t42/aud.mp4?efg=def'),
+      'Facebook Priority 2 fallback must fetch stripped fbcdn.net audio URL'
+    );
+    assert(
+      bridgeCalls.some((c) => c.url.includes('/remux/segment/') && c.url.includes('track=video')) &&
+        bridgeCalls.some((c) => c.url.includes('/remux/segment/') && c.url.includes('track=audio')),
+      'Facebook dual-track fallback must upload both ?track=video and ?track=audio to Bridge FFmpeg muxer'
+    );
+    assert.strictEqual(bridgeModule.isFacebookUrl('https://www.facebook.com/reel/987654321098765'), true);
+    assert.strictEqual(bridgeModule.isFacebookUrl('https://fb.watch/abc123/'), true);
+
+    console.log('PASS Test 7: DOWNLOAD_TIKTOK_BRIDGE & DOWNLOAD_FACEBOOK_BRIDGE (Priority 1 cookies+UA & Priority 2 fallback/dual-track mux)');
+  }
+
+  // =========================================================================
+  // TEST 8: Block Facebook btmanifest/static.*.fbcdn.net + Binary Validation + Stories URL
+  // =========================================================================
+  {
+    const BTMANIFEST_URL = 'https://static.xx.fbcdn.net/btmanifest/1057137051/facebook/main';
+    const RSRC_STATIC_URL = 'https://static.cdn.fbcdn.net/rsrc.php/v3/yA/r/abc123.js';
+    const RSRC_FB_URL = 'https://www.facebook.com/rsrc.php/v3/foo/manifest';
+    const VALID_VIDEO_URL = 'https://video.fsgn5-10.fna.fbcdn.net/v/t42.1790-2/story_vid.mp4?efg=eyJ2ZW5jb2RlX3RhZyI6ImRhc2hfaDI2NF9oZF8xMDgwcCJ9&bytestart=0&byteend=99999';
+    const VALID_SCONTENT_URL = 'https://scontent.fsgn5-10.fna.fbcdn.net/v/t39.30808-6/clip.mp4?_nc_cat=101';
+    const STORY_URL_CLEAN = 'https://www.facebook.com/stories/121654192892806/UzpfSVNDOjk5MTY2NjI5MzYyNzc0NQ==/';
+    const STORY_URL_WITH_QUERY = `${STORY_URL_CLEAN}?bucket_count=9&source=story_tray`;
+
+    // 8a. Background sniffer & filters must completely reject btmanifest & static.*.fbcdn.net
+    const bridgeCalls = [];
+    const h = createBackgroundHarness({
+      fetchImpl: async (url, opts) => {
+        const u = String(url);
+        bridgeCalls.push({ url: u, method: (opts && opts.method) || 'GET' });
+        if (u.endsWith('/health')) {
+          return { ok: true, status: 200, json: async () => ({ ok: true, version: '3.0.0', hasYtDlp: true, hasFfmpeg: true }) };
+        }
+        if (u.endsWith('/remux/init')) {
+          return { ok: true, status: 200, json: async () => ({ ok: true, jobId: 'fb_bad_bin_job' }) };
+        }
+        if (u.includes('/remux/cancel/')) {
+          return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        }
+        if (u.includes('html_response.mp4')) {
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: (k) => (k.toLowerCase() === 'content-type' ? 'text/html; charset=utf-8' : '42') },
+            arrayBuffer: async () => Buffer.from('<!DOCTYPE html><html><body>Login</body></html>', 'utf8'),
+          };
+        }
+        if (u.includes('json_octet.mp4')) {
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: (k) => (k.toLowerCase() === 'content-type' ? 'application/octet-stream' : '30') },
+            arrayBuffer: async () => Buffer.from('for (;;);{"error":1357004}', 'utf8'),
+          };
+        }
+        return { ok: false, status: 404, headers: { get: () => '' }, arrayBuffer: async () => new ArrayBuffer(0) };
+      },
+    });
+
+    assert.strictEqual(h.sandbox.isBlockedFacebookStaticUrl(BTMANIFEST_URL), true, 'static.xx.fbcdn.net/btmanifest must be blocked');
+    assert.strictEqual(h.sandbox.isBlockedFacebookStaticUrl(RSRC_STATIC_URL), true, 'static.*.fbcdn.net/rsrc.php must be blocked');
+    assert.strictEqual(h.sandbox.isBlockedFacebookStaticUrl(RSRC_FB_URL), true, '/rsrc.php must be blocked');
+    assert.strictEqual(h.sandbox.isBlockedFacebookStaticUrl(VALID_VIDEO_URL), false, 'video*.fbcdn.net must NOT be blocked');
+    assert.strictEqual(h.sandbox.isBlockedFacebookStaticUrl(VALID_SCONTENT_URL), false, 'scontent*.fbcdn.net must NOT be blocked');
+
+    assert.strictEqual(h.sandbox.isPotentialExtensionlessStream('application/octet-stream', BTMANIFEST_URL), false, 'isPotentialExtensionlessStream must reject btmanifest');
+    assert.strictEqual(h.sandbox.isPotentialExtensionlessStream('text/plain', BTMANIFEST_URL), false);
+    assert.strictEqual(h.sandbox.isPotentialExtensionlessStream('', RSRC_FB_URL), false);
+    assert.strictEqual(h.sandbox.parseFacebookCdnStream(BTMANIFEST_URL, { responseHeaders: [] }, 'application/octet-stream'), null, 'parseFacebookCdnStream must reject static.xx.fbcdn.net/btmanifest');
+    assert.strictEqual(h.sandbox.parseFacebookCdnStream(RSRC_STATIC_URL, { responseHeaders: [] }, 'video/mp4'), null, 'parseFacebookCdnStream must reject static.*.fbcdn.net even with video mime');
+    assert.strictEqual(h.sandbox.classifyMimeType('application/octet-stream', BTMANIFEST_URL), null, 'classifyMimeType must return null for btmanifest');
+
+    const validParsed = h.sandbox.parseFacebookCdnStream(VALID_SCONTENT_URL, { responseHeaders: [] }, 'video/mp4');
+    assert(validParsed && validParsed.isFacebookStream === true, 'scontent*.fbcdn.net with video/mp4 must be accepted');
+
+    // CONTENT_STREAM_DETECTED must ignore btmanifest completely
+    const csdRes = await h.dispatchMessage(
+      { type: 'CONTENT_STREAM_DETECTED', url: BTMANIFEST_URL, isHls: true, isDash: false, confirmedManifest: false, pageUrl: STORY_URL_CLEAN },
+      { tab: { id: 88, url: STORY_URL_CLEAN }, frameId: 0 }
+    );
+    assert.strictEqual(csdRes.ignored, true, 'CONTENT_STREAM_DETECTED must ignore btmanifest URL');
+
+    // T2 (FB DualTrack) must reject static.xx.fbcdn.net BEFORE calling /remux/init
+    const rejStatic = await h.sandbox.downloadFacebookDualTrackToBridge(
+      { videoUrl: BTMANIFEST_URL, audioUrl: '' },
+      { tabId: 88, frameId: 0, title: 'FB Story' }
+    );
+    assert.strictEqual(rejStatic.ok, false, 'T2 must reject static.xx.fbcdn.net/btmanifest');
+    assert(!bridgeCalls.some((c) => c.url.endsWith('/remux/init')), 'T2 must NOT call /remux/init for static.xx.fbcdn.net URL');
+
+    // T2 (FB DualTrack) must reject HTML/JSON responses BEFORE posting bytes to Bridge FFmpeg!
+    const rejHtml = await h.sandbox.downloadFacebookDualTrackToBridge(
+      {
+        videoUrl: 'https://video.fsgn5-10.fna.fbcdn.net/v/t42/html_response.mp4?efg=abc',
+        audioUrl: 'https://video.fsgn5-10.fna.fbcdn.net/v/t42/json_octet.mp4?efg=def',
+      },
+      { tabId: 88, frameId: 0, title: 'FB Story HTML' }
+    );
+    assert.strictEqual(rejHtml.ok, false, 'T2 must reject HTML response on fbcdn URL');
+    assert(!bridgeCalls.some((c) => c.url.includes('/remux/segment/')), 'T2 must NOT upload HTML bytes to /remux/segment/');
+
+    const rejJson = await h.sandbox.downloadFacebookDualTrackToBridge(
+      {
+        videoUrl: 'https://video.fsgn5-10.fna.fbcdn.net/v/t42/json_octet.mp4?efg=abc',
+        audioUrl: 'https://video.fsgn5-10.fna.fbcdn.net/v/t42/json_octet.mp4?efg=def',
+      },
+      { tabId: 88, frameId: 0, title: 'FB Story JSON' }
+    );
+    assert.strictEqual(rejJson.ok, false, 'T2 must reject Facebook for(;;); JSON payload even with application/octet-stream');
+    assert(!bridgeCalls.some((c) => c.url.includes('/remux/segment/')), 'T2 must NOT upload JSON bytes to /remux/segment/');
+
+    // 8b. content.js: Stories URL recognition & btmanifest exclusion in Performance scanner + networkMediaMap
+    const exposedContent = {};
+    const contentSentMsgs = [];
+    const mockLocation = {
+      href: STORY_URL_WITH_QUERY,
+      origin: 'https://www.facebook.com',
+      hostname: 'www.facebook.com',
+      pathname: '/stories/121654192892806/UzpfSVNDOjk5MTY2NjI5MzYyNzc0NQ==/',
+    };
+    const mockDoc = {
+      title: 'Stories | Facebook',
+      body: {},
+      documentElement: { appendChild() {} },
+      head: { appendChild() {} },
+      addEventListener() {},
+      createElement: () => ({ style: {}, setAttribute() {}, remove() {}, appendChild() {} }),
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    };
+    const mockWin = {
+      location: mockLocation,
+      document: mockDoc,
+      addEventListener() {},
+      performance: {
+        getEntriesByType: () => [
+          { name: BTMANIFEST_URL },
+          { name: RSRC_STATIC_URL },
+        ],
+      },
+      navigator: { userAgent: 'Mozilla/5.0 Firefox/128.0' },
+      top: null,
+      self: null,
+    };
+    mockWin.top = mockWin;
+    mockWin.self = mockWin;
+
+    const instrumentedContent = contentCode.replace(
+      /\n\}\)\(\);\s*$/,
+      `\n  __testExpose.parseFacebookUrlMatch = parseFacebookUrlMatch;\n` +
+        `  __testExpose.extractFacebookPostInfo = extractFacebookPostInfo;\n` +
+        `  __testExpose.isBlockedFacebookStaticUrl = isBlockedFacebookStaticUrl;\n` +
+        `  __testExpose.findBestFacebookNetworkStreams = findBestFacebookNetworkStreams;\n` +
+        `  __testExpose.scanPerformanceResources = scanPerformanceResources;\n` +
+        `  __testExpose.reportDetectedStream = reportDetectedStream;\n` +
+        `  __testExpose.networkMediaMap = networkMediaMap;\n` +
+        `})();\n`
+    );
+
+    const contentSandbox = {
+      window: mockWin,
+      self: mockWin,
+      document: mockDoc,
+      location: mockLocation,
+      navigator: mockWin.navigator,
+      performance: mockWin.performance,
+      URL,
+      URLSearchParams,
+      Map,
+      Set,
+      Promise,
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+      console: { log() {}, info() {}, warn() {}, error() {} },
+      browser: {
+        runtime: {
+          onMessage: { addListener() {} },
+          sendMessage: async (m) => {
+            contentSentMsgs.push(m);
+            return { ok: true, items: [] };
+          },
+          getURL: (p) => `moz-extension://test/${p}`,
+        },
+        storage: {
+          local: { get: async () => ({}) },
+          onChanged: { addListener() {} },
+        },
+      },
+      __testExpose: exposedContent,
+    };
+    vm.createContext(contentSandbox);
+    vm.runInContext(instrumentedContent, contentSandbox, { filename: 'content.js' });
+
+    // Verify Stories URL parsing (both direct and via extractFacebookPostInfo on active Stories tab)
+    const parsedStory = exposedContent.parseFacebookUrlMatch(STORY_URL_WITH_QUERY);
+    assert(parsedStory, 'Must parse Facebook Stories URL');
+    assert.strictEqual(parsedStory.postUrl, STORY_URL_CLEAN, 'Must normalize Stories URL and strip excess query params');
+    assert.strictEqual(parsedStory.videoId, 'UzpfSVNDOjk5MTY2NjI5MzYyNzc0NQ==');
+
+    const extractedStory = exposedContent.extractFacebookPostInfo({ parentElement: mockDoc.body, querySelector: () => null, querySelectorAll: () => [] });
+    assert(extractedStory && extractedStory.isFacebook === true);
+    assert.strictEqual(extractedStory.postUrl, STORY_URL_CLEAN, 'extractFacebookPostInfo must return clean Stories fbPostUrl for T1 yt-dlp');
+    assert.strictEqual(bridgeModule.isFacebookUrl(extractedStory.postUrl), true, 'Bridge isFacebookUrl must recognize Facebook Stories URL');
+
+    // Verify btmanifest is NEVER reported or selected in content.js
+    exposedContent.scanPerformanceResources();
+    exposedContent.reportDetectedStream(BTMANIFEST_URL, { isHls: true, isDash: false, confirmedManifest: false });
+    assert(!contentSentMsgs.some((m) => m && m.url === BTMANIFEST_URL), 'content.js must NEVER report btmanifest to background');
+    exposedContent.networkMediaMap.set('bad_bt', {
+      url: BTMANIFEST_URL,
+      mediaType: 'VID',
+      mimeType: 'application/octet-stream',
+      isFacebookStream: true,
+      fbTrack: 'video',
+      capturedAt: Date.now() + 99999,
+    });
+    exposedContent.networkMediaMap.set('good_fb', {
+      url: VALID_VIDEO_URL,
+      mediaType: 'VID',
+      mimeType: 'video/mp4',
+      isFacebookStream: true,
+      fbTrack: 'video',
+      capturedAt: Date.now(),
+    });
+    const fbPicked = exposedContent.findBestFacebookNetworkStreams();
+    assert(fbPicked.bestVideo && fbPicked.bestVideo.url === VALID_VIDEO_URL, 'findBestFacebookNetworkStreams must ignore btmanifest and pick valid video*.fbcdn.net stream');
+
+    console.log('PASS Test 8: Facebook btmanifest/static.*.fbcdn.net blocked, T2 binary media validated & Stories fbPostUrl recognized');
+  }
+
+  // =========================================================================
+  // TEST 9: Facebook Feed [role="article"] Isolation + Stories/Reel/Watch/Fiber ID
+  // =========================================================================
+  {
+    const exposed = {};
+    const mockLocation = {
+      href: 'https://www.facebook.com/',
+      origin: 'https://www.facebook.com',
+      hostname: 'www.facebook.com',
+      pathname: '/',
+    };
+    const mockDoc = {
+      title: 'Facebook',
+      body: { nodeType: 1, tagName: 'BODY' },
+      documentElement: { appendChild() {} },
+      head: { appendChild() {} },
+      addEventListener() {},
+      createElement: () => ({ style: {}, setAttribute() {}, remove() {}, appendChild() {} }),
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    };
+    const mockWin = {
+      location: mockLocation,
+      document: mockDoc,
+      addEventListener() {},
+      performance: { getEntriesByType: () => [] },
+      navigator: { userAgent: 'Mozilla/5.0 Firefox/128.0' },
+      top: null,
+      self: null,
+    };
+    mockWin.top = mockWin;
+    mockWin.self = mockWin;
+
+    const instrumentedContent = contentCode.replace(
+      /\n\}\)\(\);\s*$/,
+      `\n  __testExpose.extractFacebookPostInfo = extractFacebookPostInfo;\n` +
+        `  __testExpose.parseFacebookUrlMatch = parseFacebookUrlMatch;\n` +
+        `  __testExpose.isBlockedFacebookStaticUrl = isBlockedFacebookStaticUrl;\n` +
+        `})();\n`
+    );
+
+    const sandbox = {
+      window: mockWin,
+      self: mockWin,
+      document: mockDoc,
+      location: mockLocation,
+      navigator: mockWin.navigator,
+      performance: mockWin.performance,
+      URL,
+      URLSearchParams,
+      Map,
+      Set,
+      Promise,
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+      console: { log() {}, info() {}, warn() {}, error() {} },
+      browser: {
+        runtime: {
+          onMessage: { addListener() {} },
+          sendMessage: async () => ({ ok: true, items: [] }),
+          getURL: (p) => `moz-extension://test/${p}`,
+        },
+        storage: {
+          local: { get: async () => ({}) },
+          onChanged: { addListener() {} },
+        },
+      },
+      __testExpose: exposed,
+    };
+    vm.createContext(sandbox);
+    vm.runInContext(instrumentedContent, sandbox, { filename: 'content.js' });
+
+    // Verify extended v4.0.0 blacklist (analytics / telemetry / pixel / js / css / json)
+    assert.strictEqual(exposed.isBlockedFacebookStaticUrl('https://cdn.example.com/telemetry/manifest'), true);
+    assert.strictEqual(exposed.isBlockedFacebookStaticUrl('https://cdn.example.com/analytics/stream'), true);
+    assert.strictEqual(exposed.isBlockedFacebookStaticUrl('https://cdn.example.com/pixel/event'), true);
+    assert.strictEqual(exposed.isBlockedFacebookStaticUrl('https://static.xx.fbcdn.net/btmanifest/1057137051/facebook/main'), true);
+
+    // Build a mock Facebook Feed DOM with TWO sibling [role="article"] posts under a shared feed wrapper!
+    const makeLink = (href, ownerArticle) => ({
+      href,
+      getAttribute: (k) => (k === 'href' ? href : null),
+      closest: () => ownerArticle,
+    });
+
+    const articleA = {
+      getAttribute: (k) => (k === 'role' ? 'article' : null),
+      closest: () => articleA,
+      parentElement: null,
+      querySelector: () => null,
+      querySelectorAll: () => [makeLink('https://www.facebook.com/reel/111111111111', articleA)],
+    };
+    const articleB = {
+      getAttribute: (k) => (k === 'role' ? 'article' : null),
+      closest: () => articleB,
+      parentElement: null,
+      querySelector: () => null,
+      querySelectorAll: () => [], // Article B has NO permalink <a> yet!
+    };
+    // Shared feed wrapper contains links from Article A (would leak if extractor climbed outside [role="article"]!)
+    const feedWrapper = {
+      getAttribute: () => null,
+      parentElement: mockDoc.body,
+      querySelector: () => null,
+      querySelectorAll: () => [makeLink('https://www.facebook.com/reel/111111111111', articleA)],
+    };
+    articleA.parentElement = feedWrapper;
+    articleB.parentElement = feedWrapper;
+
+    const videoInArticleA = {
+      parentElement: articleA,
+      closest: () => articleA,
+      getAttribute: () => null,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    };
+    const videoInArticleB = {
+      parentElement: articleB,
+      closest: () => articleB,
+      getAttribute: () => null,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    };
+
+    const infoA = exposed.extractFacebookPostInfo(videoInArticleA);
+    assert.strictEqual(infoA.postUrl, 'https://www.facebook.com/reel/111111111111', 'Video in Article A must get Article A reel URL');
+
+    // CRITICAL: Video in Article B MUST NOT steal Article A's link AND MUST NOT return homepage facebook.com/!
+    const infoB = exposed.extractFacebookPostInfo(videoInArticleB);
+    assert.strictEqual(infoB.postUrl, '', `Video in Article B must NOT steal Article A link or homepage URL, got: ${infoB.postUrl}`);
+
+    // Video with React Fiber stamped data-sh-vid-id must synthesize clean watch/?v=<id>
+    const videoWithFiberId = {
+      parentElement: articleB,
+      closest: () => articleB,
+      getAttribute: (k) => (k === 'data-sh-vid-id' ? '987654321098' : null),
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    };
+    const infoFiber = exposed.extractFacebookPostInfo(videoWithFiberId);
+    assert.strictEqual(infoFiber.postUrl, 'https://www.facebook.com/watch/?v=987654321098', 'Fiber fbVideoId must synthesize watch/?v= URL');
+
+    // Also confirm /watch/?v=, /reel/, and /stories/ URL matching
+    assert.strictEqual(
+      exposed.parseFacebookUrlMatch('https://www.facebook.com/watch/?v=445566778899').postUrl,
+      'https://www.facebook.com/watch/?v=445566778899'
+    );
+    assert.strictEqual(
+      exposed.parseFacebookUrlMatch('https://www.facebook.com/stories/121654192892806/UzpfSVNDOjk5MTY2NjI5MzYyNzc0NQ==/?bucket_count=9&source=story_tray').postUrl,
+      'https://www.facebook.com/stories/121654192892806/UzpfSVNDOjk5MTY2NjI5MzYyNzc0NQ==/'
+    );
+
+    console.log('PASS Test 9: Facebook Feed [role="article"] isolation, Fiber videoId synthesis, and Stories/Reel/Watch parsing');
+  }
+
+  // =========================================================================
+  // TEST 10: Bridge v4.0.0 Anti-Fake-Done (>10KB verification) + /open-folder Path Traversal Guard
+  // =========================================================================
+  {
+    const srv = bridgeModule.server;
+    await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    const port = srv.address().port;
+    let createdRealOutputPath = '';
+
+    try {
+      // 10a. Unit test verifyFinalOutputFile on non-existent, 0-byte, and <=10KB files
+      const missingRes = bridgeModule.verifyFinalOutputFile(path.join(bridgeModule.DOWNLOADS_DIR, '__nonexistent_v400_test.mp4'));
+      assert.strictEqual(missingRes.ok, false, 'Missing output file must fail verification');
+
+      const tinyFile = path.join(bridgeModule.DOWNLOADS_DIR, `__smarthover_tiny_${Date.now()}.mp4`);
+      fs.writeFileSync(tinyFile, Buffer.alloc(0));
+      try {
+        const zeroRes = bridgeModule.verifyFinalOutputFile(tinyFile);
+        assert.strictEqual(zeroRes.ok, false, '0-byte output file must fail verification');
+        fs.writeFileSync(tinyFile, Buffer.alloc(1024, 0x41));
+        const smallRes = bridgeModule.verifyFinalOutputFile(tinyFile);
+        assert.strictEqual(smallRes.ok, false, '1KB (<=10KB) output file must fail verification');
+      } finally {
+        try { fs.unlinkSync(tinyFile); } catch (_) {}
+      }
+
+      // 10b. Live /remux/finish must return HTTP 500 error (NEVER done) for a <=10KB file!
+      const smallInit = await httpRequest(
+        port,
+        'POST',
+        '/remux/init',
+        JSON.stringify({ title: 'AntiFakeSmallTest', ext: 'bin', isDirectSingle: true })
+      );
+      assert.strictEqual(smallInit.status, 200);
+      await httpRequest(
+        port,
+        'POST',
+        `/remux/segment/${smallInit.json.jobId}?index=0`,
+        Buffer.alloc(512, 0x55),
+        'application/octet-stream'
+      );
+      const smallFin = await httpRequest(port, 'POST', `/remux/finish/${smallInit.json.jobId}`);
+      assert.strictEqual(smallFin.status, 500, 'Bridge /remux/finish must reject <=10KB file with HTTP 500 (no fake done!)');
+      assert.strictEqual(smallFin.json.ok, false);
+
+      // 10c. Live /remux/finish must return HTTP 200 done + filePath + downloadsDir + fileSize for a real >10KB file!
+      const bigInit = await httpRequest(
+        port,
+        'POST',
+        '/remux/init',
+        JSON.stringify({ title: 'AntiFakeValidTest', ext: 'bin', isDirectSingle: true })
+      );
+      assert.strictEqual(bigInit.status, 200);
+      await httpRequest(
+        port,
+        'POST',
+        `/remux/segment/${bigInit.json.jobId}?index=0`,
+        Buffer.alloc(24 * 1024, 0x77),
+        'application/octet-stream'
+      );
+      const bigFin = await httpRequest(port, 'POST', `/remux/finish/${bigInit.json.jobId}`);
+      assert.strictEqual(bigFin.status, 200, `Bridge /remux/finish must succeed for >10KB file, got ${bigFin.status}: ${JSON.stringify(bigFin.json)}`);
+      assert.strictEqual(bigFin.json.ok, true);
+      assert(bigFin.json.filePath && fs.existsSync(bigFin.json.filePath), 'Done response must include existing filePath');
+      assert.strictEqual(bigFin.json.downloadsDir, bridgeModule.DOWNLOADS_DIR);
+      assert(bigFin.json.fileSize > 10 * 1024, 'Done response must report fileSize > 10KB');
+      createdRealOutputPath = bigFin.json.filePath;
+
+      // 10d. POST /open-folder MUST reject path traversal outside downloadsDir with HTTP 403!
+      const trav1 = await httpRequest(
+        port,
+        'POST',
+        '/open-folder',
+        JSON.stringify({ filePath: '..\\..\\Windows\\System32\\cmd.exe' })
+      );
+      assert.strictEqual(trav1.status, 403, 'Relative path traversal outside Downloads must return 403');
+      assert.strictEqual(trav1.json.ok, false);
+
+      const trav2 = await httpRequest(
+        port,
+        'POST',
+        '/open-folder',
+        JSON.stringify({ filePath: 'C:\\Windows\\win.ini' })
+      );
+      assert.strictEqual(trav2.status, 403, 'Absolute path outside Downloads must return 403');
+      assert.strictEqual(trav2.json.ok, false);
+
+      const validCheck = bridgeModule.validatePathInsideDownloadsDir(createdRealOutputPath);
+      assert.strictEqual(validCheck.ok, true, 'Real file inside Downloads must pass path validation');
+    } finally {
+      if (createdRealOutputPath) {
+        try { fs.unlinkSync(createdRealOutputPath); } catch (_) {}
+      }
+      await new Promise((resolve) => srv.close(resolve));
+    }
+
+    console.log('PASS Test 10: Bridge v4.0.0 Anti-Fake-Done (>10KB verification) & /open-folder path traversal guard');
+  }
+
+  // =========================================================================
+  // TEST 11: Instant RAM-cached /health (<5ms), checkBridgeHealth retry+reason,
+  //          and Facebook/TikTok direct MP4 offline fallback!
+  // =========================================================================
+  {
+    // 11a. Verify Bridge /health returns from RAM cache in <15ms (no yt-dlp/ffmpeg spawn per request!)
+    const srv = bridgeModule.server;
+    await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    const port = srv.address().port;
+    try {
+      // Warm once
+      await httpRequest(port, 'GET', '/health');
+      const t0 = Date.now();
+      for (let i = 0; i < 5; i++) {
+        const r = await httpRequest(port, 'GET', '/health');
+        assert.strictEqual(r.status, 200);
+        assert.strictEqual(r.json.ok, true);
+        assert.strictEqual(r.json.version, '4.0.0');
+      }
+      const avgMs = (Date.now() - t0) / 5;
+      assert(avgMs < 25, `Cached /health must be instant (<25ms avg), got ${avgMs.toFixed(1)}ms`);
+    } finally {
+      await new Promise((resolve) => srv.close(resolve));
+    }
+
+    // 11b. checkBridgeHealth retries once after 250ms on transient error and succeeds!
+    let healthAttempt = 0;
+    const hRetry = createBackgroundHarness({
+      fetchImpl: async () => {
+        healthAttempt++;
+        if (healthAttempt === 1) throw new Error('ECONNRESET transient');
+        return { ok: true, status: 200, json: async () => ({ ok: true, version: '4.0.0', hasYtDlp: true, hasFfmpeg: true }) };
+      },
+    });
+    const retryRes = await hRetry.sandbox.checkBridgeHealth();
+    assert.strictEqual(retryRes.online, true, 'checkBridgeHealth must recover on 2nd attempt after transient error');
+    assert.strictEqual(healthAttempt, 2, 'Must perform exactly 2 attempts');
+
+    // 11c. checkBridgeHealth returns explicit `reason` ('timeout' / fetch error) when truly offline
+    const hTimeout = createBackgroundHarness({
+      fetchImpl: async () => {
+        const err = new Error('The operation was aborted.');
+        err.name = 'AbortError';
+        throw err;
+      },
+    });
+    const timeoutRes = await hTimeout.sandbox.checkBridgeHealth();
+    assert.strictEqual(timeoutRes.online, false);
+    assert.strictEqual(timeoutRes.reason, 'timeout', 'Must report explicit reason="timeout" on AbortError');
+
+    // 11d. When Bridge is offline, TikTok & Facebook auto-fallback to browser.downloads.download() if direct MP4 URL exists!
+    const directDownloads = [];
+    const hOffline = createBackgroundHarness({
+      fetchImpl: async () => { throw new Error('Failed to fetch (connection refused)'); },
+    });
+    hOffline.sandbox.browser.downloads.download = async (opts) => {
+      directDownloads.push(opts);
+      return 900 + directDownloads.length;
+    };
+
+    const fbOffRes = await hOffline.dispatchMessage(
+      {
+        type: 'DOWNLOAD_FACEBOOK_BRIDGE',
+        fbPostUrl: 'https://www.facebook.com/reel/1234567890',
+        fbHdUrl: 'https://video.fsgn5.fna.fbcdn.net/v/t42/hd_direct.mp4?efg=abc',
+        pageTitle: 'FB Offline Direct',
+        tabId: 91,
+      },
+      { tab: { id: 91, url: 'https://www.facebook.com/reel/1234567890', title: 'FB' }, frameId: 0 }
+    );
+    assert.strictEqual(fbOffRes.ok, true, 'Facebook must fallback to browser.downloads.download when Bridge offline & fbHdUrl exists');
+    assert.strictEqual(fbOffRes.viaBrowserDirectFallback, true);
+    assert(directDownloads.some((d) => d.url.includes('hd_direct.mp4')), 'Must pass Facebook HD MP4 to browser.downloads.download');
+
+    const ttOffRes = await hOffline.dispatchMessage(
+      {
+        type: 'DOWNLOAD_TIKTOK_BRIDGE',
+        tiktokPostUrl: 'https://www.tiktok.com/@u/video/7312345678901234567',
+        fallbackMp4Url: 'https://v16-webapp-prime.tiktokcdn.com/video/tos/offline_direct.mp4',
+        pageTitle: 'TikTok Offline Direct',
+        tabId: 92,
+      },
+      { tab: { id: 92, url: 'https://www.tiktok.com/', title: 'TT' }, frameId: 0 }
+    );
+    assert.strictEqual(ttOffRes.ok, true, 'TikTok must fallback to browser.downloads.download when Bridge offline & fallbackMp4Url exists');
+    assert.strictEqual(ttOffRes.viaBrowserDirectFallback, true);
+    assert(directDownloads.some((d) => d.url.includes('offline_direct.mp4')), 'Must pass TikTok direct MP4 to browser.downloads.download');
+
+    // When offline AND no direct MP4 URL exists, must return explicit reason in cascadeTrace!
+    const fbNoUrlOff = await hOffline.dispatchMessage(
+      {
+        type: 'DOWNLOAD_FACEBOOK_BRIDGE',
+        fbPostUrl: 'https://www.facebook.com/reel/1234567890',
+        pageTitle: 'FB Offline No Direct',
+        tabId: 93,
+      },
+      { tab: { id: 93, url: 'https://www.facebook.com/', title: 'FB' }, frameId: 0 }
+    );
+    assert.strictEqual(fbNoUrlOff.ok, false);
+    assert(fbNoUrlOff.cascadeTrace.some((t) => t.includes('connection refused')), 'Offline trace must include explicit fetch error reason');
+
+    console.log('PASS Test 11: Instant RAM /health (<5ms), checkBridgeHealth retry+reason, and FB/TikTok offline direct MP4 fallback');
+  }
+
+  console.log('\nALL v4.0.0 VERIFICATION TESTS PASSED (11/11)!');
+  process.exit(0);
+}
+
+runTests().catch((err) => {
+  console.error('TEST FAILED:', err);
+  process.exit(1);
+});

@@ -1,0 +1,29 @@
+# Dependencies
+node_modules/
+
+# Logs & runtime diagnostics
+*.log
+companion/bridge.log
+companion/bridge.log.*
+
+# Temporary files, cookies & remux workspaces
+**/cookies*.txt
+**/remux_*
+**/temp_*
+*.tmp
+*.part
+*.ytdl
+
+# Built packages & archives
+dist/
+*.xpi
+*.rar
+*.zip
+*.7z
+
+# Environment & OS metadata
+.env
+.env.*
+.DS_Store
+Thumbs.db
+desktop.ini

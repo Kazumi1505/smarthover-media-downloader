@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>SmartHover Media Downloader v5.0.0</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <div class="app">
+    <!-- Header -->
+    <header class="header">
+      <div class="brand">
+        <img class="brand-icon" src="icons/icon-32.png" alt="SmartHover">
+        <div class="brand-text">
+          <div class="brand-title-row">
+            <h1>SmartHover</h1>
+            <span class="bridge-pill offline" id="bridgeStatus" title="Đang kiểm tra Local Companion Bridge (127.0.0.1:17890)...">
+              <span class="bridge-dot"></span>
+              <span id="bridgeLabel">Bridge: Offline</span>
+            </span>
+          </div>
+          <span class="subtitle" id="pageHost">Đang quét trang...</span>
+        </div>
+      </div>
+
+      <div class="header-actions">
+        <label class="toggle-wrap" title="Bật/Tắt thanh công cụ khi di chuột vào media">
+          <input type="checkbox" id="hoverToggle" checked>
+          <span class="toggle-track">
+            <span class="toggle-thumb"></span>
+          </span>
+          <span class="toggle-label">Hover</span>
+        </label>
+        <button type="button" class="icon-btn" id="rescanBtn" title="Quét lại media trên tab này">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12a9 9 0 1 1-2.64-6.36"/>
+            <path d="M21 3v6h-6"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Primary View Switcher (Media vs Downloads Manager v3.0.0) -->
+    <div class="view-switcher" role="tablist" aria-label="Chế độ xem">
+      <button type="button" class="view-btn active" id="viewMediaBtn" data-view="media" role="tab" aria-selected="true">
+        <span>Media trên trang</span>
+      </button>
+      <button type="button" class="view-btn" id="viewDownloadsBtn" data-view="downloads" role="tab" aria-selected="false">
+        <span>Tiến trình &amp; Lịch sử</span>
+        <span class="count-pill active-jobs-pill hidden" id="countActiveJobs">0</span>
+      </button>
+    </div>
+
+    <!-- Filter Tabs (Media View) -->
+    <nav class="tabs" id="mediaFilterTabs" role="tablist" aria-label="Bộ lọc loại media">
+      <button type="button" class="tab-btn active" data-filter="ALL" role="tab" aria-selected="true">
+        <span>Tất cả</span>
+        <span class="count-pill" id="countAll">0</span>
+      </button>
+      <button type="button" class="tab-btn" data-filter="IMG" role="tab" aria-selected="false">
+        <span>Ảnh</span>
+        <span class="count-pill" id="countImg">0</span>
+      </button>
+      <button type="button" class="tab-btn" data-filter="VID" role="tab" aria-selected="false">
+        <span>Video</span>
+        <span class="count-pill" id="countVid">0</span>
+      </button>
+      <button type="button" class="tab-btn" data-filter="AUD" role="tab" aria-selected="false">
+        <span>Âm thanh</span>
+        <span class="count-pill" id="countAud">0</span>
+      </button>
+    </nav>
+
+    <!-- Notice banner (for restricted pages or feedback) -->
+    <div class="notice hidden" id="noticeBanner"></div>
+
+    <!-- Media List -->
+    <main class="media-container" id="mediaList">
+      <div class="empty-state" id="emptyState">
+        <div class="empty-icon">🔍</div>
+        <p class="empty-title">Đang tìm kiếm media...</p>
+        <p class="empty-desc">Di chuột vào ảnh/video trên trang hoặc phát video để bộ bắt gói tin tự động nhận diện.</p>
+      </div>
+    </main>
+
+    <!-- Downloads Manager & Bridge Logs View (v3.0.0) -->
+    <section class="downloads-view hidden" id="downloadsView">
+      <div class="downloads-toolbar">
+        <span class="downloads-summary" id="downloadsSummary">Đang tải 0 • Lịch sử 0</span>
+        <div class="downloads-toolbar-actions">
+          <button type="button" class="mini-chip-btn" id="updateYtDlpBtn" title="Cập nhật yt-dlp lên bản mới nhất (yt-dlp -U)">
+            Update yt-dlp
+          </button>
+          <button type="button" class="mini-chip-btn" id="toggleLogsBtn" title="Xem 40 dòng cuối của companion/bridge.log">
+            Xem Log Bridge
+          </button>
+          <button type="button" class="mini-chip-btn" id="copyLogsBtn" title="Copy nhanh log Bridge vào clipboard">
+            Copy Log
+          </button>
+        </div>
+      </div>
+
+      <div class="log-panel hidden" id="bridgeLogPanel">
+        <div class="log-panel-header">
+          <span>companion/bridge.log (40 dòng cuối)</span>
+          <button type="button" class="mini-chip-btn" id="refreshLogsBtn">Làm mới</button>
+        </div>
+        <pre class="log-pre" id="bridgeLogPre">Đang tải log...</pre>
+      </div>
+
+      <div class="downloads-list" id="downloadsList">
+        <div class="empty-state">
+          <div class="empty-icon">📥</div>
+          <p class="empty-title">Chưa có tiến trình tải nào</p>
+          <p class="empty-desc">Các video đang tải và 15 lịch sử tải gần nhất sẽ hiển thị trực tiếp tại đây.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- Footer / Bulk Actions -->
+    <footer class="footer" id="mediaFooter">
+      <div class="footer-info">
+        <span id="statusSummary">0 mục được tìm thấy</span>
+      </div>
+      <div class="footer-actions">
+        <button type="button" class="btn btn-rec" id="fastRecBtn" title="Ghi nhanh kiểu Cat-Catch (tự tua đệm để tải trọn tập trong ~30-60s, miễn nhiễm 403)">
+          <span>⚡</span>
+          <span id="fastRecLabel">Fast REC</span>
+        </button>
+        <button type="button" class="btn btn-rec" id="liveRecBtn" title="Ghi luồng theo thời gian thực (miễn nhiễm 100% lỗi 403/token 1 lần)">
+          <span class="rec-dot"></span>
+          <span id="liveRecLabel">REC</span>
+        </button>
+        <button type="button" class="btn btn-ghost" id="clearBtn" title="Xóa danh sách gói tin mạng đã bắt của tab này">
+          Xóa đệm
+        </button>
+        <button type="button" class="btn btn-primary" id="downloadAllBtn" disabled>
+          <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3v12"/>
+            <path d="m7 10 5 5 5-5"/>
+            <path d="M5 20h14"/>
+          </svg>
+          <span id="downloadAllLabel">Tải tất cả</span>
+        </button>
+      </div>
+    </footer>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

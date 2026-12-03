@@ -1,0 +1,26 @@
+{
+  "name": "smarthover-media-downloader",
+  "version": "5.0.0",
+  "description": "IDM-style Firefox media downloader with Smart Multi-Layer Video Hit-Testing, React Fiber & API binding, 4-Tier Download Cascade, and zero-dependency Local Companion Bridge (yt-dlp + FFmpeg).",
+  "private": false,
+  "license": "MIT",
+  "scripts": {
+    "start": "node companion/server.js",
+    "test": "node verify_v500.js",
+    "build": "node scripts/build.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "keywords": [
+    "firefox-extension",
+    "media-downloader",
+    "hls",
+    "m3u8",
+    "yt-dlp",
+    "ffmpeg",
+    "youtube",
+    "tiktok",
+    "facebook"
+  ]
+}
