@@ -3216,12 +3216,33 @@
       e.preventDefault();
       e.stopPropagation();
       const fp = toastOpenFolderBtn.dataset.filePath || '';
+      const fn = toastOpenFolderBtn.dataset.filename || '';
+      // Clear finished checkmark state cleanly so Mini Pill never stays stuck on green ✓
+      if (activeBridgeJob && (activeBridgeJob.state === 'done' || activeBridgeJob.state === 'error')) {
+        clearTimeout(dlFeedbackTimer);
+        activeBridgeJob = null;
+        resetButtonStates();
+      }
+      toastOpenFolderBtn.disabled = true;
       try {
-        await browser.runtime.sendMessage({
+        const res = await browser.runtime.sendMessage({
           type: 'OPEN_BRIDGE_FOLDER',
           filePath: fp,
+          filename: fn,
         });
-      } catch (_) {}
+        if (res && res.ok) {
+          toastOpenFolderBtn.textContent = '✓ Đã mở';
+        } else {
+          toastOpenFolderBtn.textContent = 'Lỗi mở';
+        }
+      } catch (_) {
+        toastOpenFolderBtn.textContent = 'Lỗi mở';
+      } finally {
+        setTimeout(() => {
+          toastOpenFolderBtn.disabled = false;
+          toastOpenFolderBtn.textContent = 'Mở thư mục';
+        }, 1600);
+      }
     });
 
     qualityBtn.addEventListener('click', (e) => {
@@ -3575,9 +3596,12 @@
       refs.toastCopyBtn.classList.add('hidden');
       refs.toastCopyBtn.dataset.diagLog = '';
       if (refs.toastOpenFolderBtn) {
-        const showOpenBtn = Boolean(variant === 'success' && diagMeta && (diagMeta.filePath || diagMeta.downloadsDir));
+        const showOpenBtn = Boolean(variant === 'success' && diagMeta && (diagMeta.filePath || diagMeta.filename || diagMeta.downloadsDir));
         refs.toastOpenFolderBtn.classList.toggle('hidden', !showOpenBtn);
+        refs.toastOpenFolderBtn.disabled = false;
+        refs.toastOpenFolderBtn.textContent = 'Mở thư mục';
         refs.toastOpenFolderBtn.dataset.filePath = showOpenBtn ? (diagMeta.filePath || '') : '';
+        refs.toastOpenFolderBtn.dataset.filename = showOpenBtn ? (diagMeta.filename || '') : '';
       }
     }
 
@@ -3856,6 +3880,11 @@
 
     updateToolbarBadge(mediaInfo);
     if (!isSameElement) {
+      // If a previous download already finished (done/error), clear activeBridgeJob before resetting buttons
+      // so cancelling dlFeedbackTimer never leaves the green checkmark stuck permanently!
+      if (activeBridgeJob && (activeBridgeJob.state === 'done' || activeBridgeJob.state === 'error')) {
+        activeBridgeJob = null;
+      }
       clearTimeout(dlFeedbackTimer);
       clearTimeout(audioFeedbackTimer);
       clearTimeout(ytdlpFeedbackTimer);
@@ -4874,6 +4903,7 @@
             6500,
             {
               filePath: message.filePath || '',
+              filename: message.filename || '',
               downloadsDir: message.downloadsDir || 'Downloads',
             }
           );
@@ -4899,7 +4929,7 @@
           dlFeedbackTimer = setTimeout(() => {
             if (activeBridgeJob && activeBridgeJob.jobId === finishedId) {
               activeBridgeJob = null;
-              if (activeMediaInfo) resetButtonStates();
+              resetButtonStates();
             }
           }, resetDelay);
         }

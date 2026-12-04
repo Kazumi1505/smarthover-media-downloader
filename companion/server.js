@@ -2553,7 +2553,10 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, req, 400, { ok: false, error: err.message });
         return;
       }
-      const rawPath = typeof body.filePath === 'string' ? body.filePath : (typeof body.filename === 'string' ? body.filename : '');
+      const rawPath =
+        typeof body.filePath === 'string' && body.filePath.trim()
+          ? body.filePath.trim()
+          : (typeof body.filename === 'string' ? body.filename.trim() : '');
       const check = validatePathInsideDownloadsDir(rawPath, DOWNLOADS_DIR);
       if (!check.ok) {
         writeBridgeLog('WARN', `OPEN_FOLDER_DENIED path="${rawPath}"`);
@@ -2567,8 +2570,10 @@ const server = http.createServer(async (req, res) => {
 
       try {
         if (process.platform === 'win32') {
-          const args = isFile ? [`/select,${targetPath}`] : [DOWNLOADS_DIR];
-          const child = spawn('explorer.exe', args, { detached: true, stdio: 'ignore', windowsHide: true });
+          // Separate '/select,' and targetPath so Node does NOT wrap '/select,' inside quotes when targetPath has spaces,
+          // and NEVER set windowsHide: true for GUI explorer.exe!
+          const args = isFile ? ['/select,', targetPath] : [DOWNLOADS_DIR];
+          const child = spawn('explorer.exe', args, { detached: true, stdio: 'ignore', windowsHide: false });
           child.unref();
         } else if (process.platform === 'darwin') {
           const args = isFile ? ['-R', targetPath] : [DOWNLOADS_DIR];
