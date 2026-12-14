@@ -11,12 +11,35 @@ let activePopupBridgeJob = null;
 let popupLiveCapture = { active: false, mbText: '0.0 MB', merging: false };
 let allMediaItems = [];
 let currentFilter = 'ALL';
-let currentView = 'media'; // 'media' | 'downloads'
+let currentView = 'media'; // 'media' | 'downloads' | 'settings'
 let managedJobsState = { active: [], recent: [] };
 let downloadsPollTimer = null;
 let logsPanelOpen = false;
 let lastBridgeLogText = '';
 let isBulkDownloading = false;
+let currentSettings = {
+  hoverEnabled: true,
+  minDimension: 48,
+  speedProfile: 'balanced',
+  hlsConcurrency: 16,
+  ytDlpFragments: 8,
+  multiPartEnabled: true,
+  multiPartConnections: 6,
+  rateLimit: '',
+  useAria2c: false,
+  defaultQuality: 'best',
+  filenameTemplate: 'domain_title_time',
+  customSubfolder: '',
+  bridgeUrl: 'http://127.0.0.1:17890',
+  pillPosition: 'top-right',
+  pillOpacity: 0.65,
+  showHighlightBox: true,
+  showToasts: true,
+  hotkeyEnabled: true,
+  hotkeyCombo: 'Alt+D',
+  disabledDomains: [],
+};
+let defaultSettingsSnapshot = { ...currentSettings };
 
 const els = {
   pageHost: document.getElementById('pageHost'),
@@ -26,18 +49,51 @@ const els = {
   rescanBtn: document.getElementById('rescanBtn'),
   viewMediaBtn: document.getElementById('viewMediaBtn'),
   viewDownloadsBtn: document.getElementById('viewDownloadsBtn'),
+  viewSettingsBtn: document.getElementById('viewSettingsBtn'),
   countActiveJobs: document.getElementById('countActiveJobs'),
   mediaFilterTabs: document.getElementById('mediaFilterTabs'),
   mediaFooter: document.getElementById('mediaFooter'),
   downloadsView: document.getElementById('downloadsView'),
+  settingsView: document.getElementById('settingsView'),
   downloadsSummary: document.getElementById('downloadsSummary'),
   downloadsList: document.getElementById('downloadsList'),
   updateYtDlpBtn: document.getElementById('updateYtDlpBtn'),
   toggleLogsBtn: document.getElementById('toggleLogsBtn'),
   copyLogsBtn: document.getElementById('copyLogsBtn'),
+  clearHistoryBtn: document.getElementById('clearHistoryBtn'),
   refreshLogsBtn: document.getElementById('refreshLogsBtn'),
   bridgeLogPanel: document.getElementById('bridgeLogPanel'),
   bridgeLogPre: document.getElementById('bridgeLogPre'),
+  // Settings controls
+  speedProfileHint: document.getElementById('speedProfileHint'),
+  speedPresetBtns: Array.from(document.querySelectorAll('.preset-btn')),
+  setHlsConcurrency: document.getElementById('setHlsConcurrency'),
+  setYtDlpFragments: document.getElementById('setYtDlpFragments'),
+  setMultiPartEnabled: document.getElementById('setMultiPartEnabled'),
+  setMultiPartConns: document.getElementById('setMultiPartConns'),
+  setRateLimit: document.getElementById('setRateLimit'),
+  setUseAria2c: document.getElementById('setUseAria2c'),
+  aria2cStatusDesc: document.getElementById('aria2cStatusDesc'),
+  setDefaultQuality: document.getElementById('setDefaultQuality'),
+  setFilenameTemplate: document.getElementById('setFilenameTemplate'),
+  setCustomSubfolder: document.getElementById('setCustomSubfolder'),
+  setPillPosition: document.getElementById('setPillPosition'),
+  setPillOpacity: document.getElementById('setPillOpacity'),
+  setMinDimension: document.getElementById('setMinDimension'),
+  setShowHighlightBox: document.getElementById('setShowHighlightBox'),
+  setShowToasts: document.getElementById('setShowToasts'),
+  setHotkeyEnabled: document.getElementById('setHotkeyEnabled'),
+  setHotkeyCombo: document.getElementById('setHotkeyCombo'),
+  toggleCurrentSiteBtn: document.getElementById('toggleCurrentSiteBtn'),
+  addDomainInput: document.getElementById('addDomainInput'),
+  addDomainBtn: document.getElementById('addDomainBtn'),
+  disabledDomainsList: document.getElementById('disabledDomainsList'),
+  setBridgeUrl: document.getElementById('setBridgeUrl'),
+  testBridgeBtn: document.getElementById('testBridgeBtn'),
+  exportSettingsBtn: document.getElementById('exportSettingsBtn'),
+  importSettingsBtn: document.getElementById('importSettingsBtn'),
+  importSettingsFile: document.getElementById('importSettingsFile'),
+  resetSettingsBtn: document.getElementById('resetSettingsBtn'),
   tabButtons: Array.from(document.querySelectorAll('.tab-btn')),
   countAll: document.getElementById('countAll'),
   countImg: document.getElementById('countImg'),
@@ -144,15 +200,27 @@ function buildYtDlpCommand(videoId) {
   return `yt-dlp -f "bv*+ba/b" --merge-output-format mp4 "https://www.youtube.com/watch?v=${videoId}"`;
 }
 
-async function refreshBridgeHealth() {
+async function refreshBridgeHealth(forceRefresh = false) {
   try {
-    const res = await browser.runtime.sendMessage({ type: 'CHECK_BRIDGE_HEALTH' });
+    const res = await browser.runtime.sendMessage({ type: 'CHECK_BRIDGE_HEALTH', forceRefresh });
     bridgeHealth = res || { online: false, hasYtDlp: false, hasFfmpeg: false };
   } catch (_) {
     bridgeHealth = { online: false, hasYtDlp: false, hasFfmpeg: false };
   }
   renderBridgeBadge();
+  updateAria2cStatusText();
   return bridgeHealth;
+}
+
+function updateAria2cStatusText() {
+  if (!els.aria2cStatusDesc) return;
+  if (!bridgeHealth.online) {
+    els.aria2cStatusDesc.textContent = 'Bridge đang tắt — bật Bridge để kiểm tra aria2c';
+  } else if (bridgeHealth.hasAria2c) {
+    els.aria2cStatusDesc.textContent = '✓ Đã phát hiện aria2c trong PATH (sẵn sàng tăng tốc)';
+  } else {
+    els.aria2cStatusDesc.textContent = 'Chưa cài aria2c (yt-dlp vẫn tự tăng tốc đa mảnh)';
+  }
 }
 
 function renderBridgeBadge() {
@@ -277,6 +345,7 @@ function createJobCard(job) {
         type: 'OPEN_BRIDGE_FOLDER',
         filePath: job.filePath || '',
         filename: job.filename || '',
+        downloadId: typeof job.downloadId === 'number' ? job.downloadId : undefined,
       });
       if (!res || !res.ok) {
         showNotice((res && res.error) || 'Không thể mở thư mục (kiểm tra Local Bridge).', 'error');
@@ -401,21 +470,28 @@ async function fetchBridgeLogs() {
 }
 
 function setPopupView(viewName) {
-  currentView = viewName === 'downloads' ? 'downloads' : 'media';
+  currentView = viewName === 'downloads' ? 'downloads' : viewName === 'settings' ? 'settings' : 'media';
+  const isMedia = currentView === 'media';
   const isDownloads = currentView === 'downloads';
+  const isSettings = currentView === 'settings';
 
   if (els.viewMediaBtn) {
-    els.viewMediaBtn.classList.toggle('active', !isDownloads);
-    els.viewMediaBtn.setAttribute('aria-selected', String(!isDownloads));
+    els.viewMediaBtn.classList.toggle('active', isMedia);
+    els.viewMediaBtn.setAttribute('aria-selected', String(isMedia));
   }
   if (els.viewDownloadsBtn) {
     els.viewDownloadsBtn.classList.toggle('active', isDownloads);
     els.viewDownloadsBtn.setAttribute('aria-selected', String(isDownloads));
   }
-  if (els.mediaFilterTabs) els.mediaFilterTabs.classList.toggle('hidden', isDownloads);
-  if (els.mediaList) els.mediaList.classList.toggle('hidden', isDownloads);
-  if (els.mediaFooter) els.mediaFooter.classList.toggle('hidden', isDownloads);
+  if (els.viewSettingsBtn) {
+    els.viewSettingsBtn.classList.toggle('active', isSettings);
+    els.viewSettingsBtn.setAttribute('aria-selected', String(isSettings));
+  }
+  if (els.mediaFilterTabs) els.mediaFilterTabs.classList.toggle('hidden', !isMedia);
+  if (els.mediaList) els.mediaList.classList.toggle('hidden', !isMedia);
+  if (els.mediaFooter) els.mediaFooter.classList.toggle('hidden', !isMedia);
   if (els.downloadsView) els.downloadsView.classList.toggle('hidden', !isDownloads);
+  if (els.settingsView) els.settingsView.classList.toggle('hidden', !isSettings);
 
   if (downloadsPollTimer) {
     clearInterval(downloadsPollTimer);
@@ -427,6 +503,342 @@ function setPopupView(viewName) {
     downloadsPollTimer = setInterval(() => {
       if (currentView === 'downloads') refreshManagedJobs();
     }, 1200);
+  } else if (isSettings) {
+    renderSettingsUI();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Settings Management (v1.1.0)
+// ---------------------------------------------------------------------------
+
+function getActiveTabHostname() {
+  if (!activeTab || !activeTab.url || !/^https?:/i.test(activeTab.url)) return '';
+  try {
+    return new URL(activeTab.url).hostname.toLowerCase();
+  } catch (_) {
+    return '';
+  }
+}
+
+async function loadSettingsFromBackground() {
+  try {
+    const res = await browser.runtime.sendMessage({ type: 'GET_SETTINGS' });
+    if (res && res.ok && res.settings) {
+      currentSettings = { ...currentSettings, ...res.settings };
+      if (res.defaults) defaultSettingsSnapshot = { ...res.defaults };
+    }
+  } catch (_) {
+    try {
+      const stored = await browser.storage.local.get(Object.keys(currentSettings));
+      currentSettings = { ...currentSettings, ...stored };
+    } catch (_) {}
+  }
+  if (els.hoverToggle) els.hoverToggle.checked = currentSettings.hoverEnabled !== false;
+  renderSettingsUI();
+}
+
+async function saveSettingsPatch(patch, feedbackText = '') {
+  currentSettings = { ...currentSettings, ...patch };
+  try {
+    const res = await browser.runtime.sendMessage({ type: 'SAVE_SETTINGS', settings: currentSettings });
+    if (res && res.ok && res.settings) {
+      currentSettings = { ...res.settings };
+    } else {
+      await browser.storage.local.set(currentSettings);
+    }
+    if (els.hoverToggle) els.hoverToggle.checked = currentSettings.hoverEnabled !== false;
+    renderSettingsUI();
+    if (feedbackText) showNotice(feedbackText, 'success');
+  } catch (err) {
+    showNotice(`Không thể lưu cài đặt: ${(err && err.message) || 'Unknown'}`, 'error');
+  }
+}
+
+function renderSettingsUI() {
+  if (!els.settingsView) return;
+  const profile = currentSettings.speedProfile || 'balanced';
+  for (const btn of els.speedPresetBtns) {
+    btn.classList.toggle('active', btn.dataset.profile === profile);
+  }
+  if (els.speedProfileHint) {
+    els.speedProfileHint.textContent = profile === 'turbo' ? 'Turbo ⚡' : profile === 'safe' ? 'An toàn' : 'Cân bằng';
+    els.speedProfileHint.className = `settings-badge ${profile === 'turbo' ? 'turbo' : profile === 'safe' ? 'safe' : ''}`;
+  }
+  if (els.setHlsConcurrency) {
+    const targetHls = String(currentSettings.hlsConcurrency || 16);
+    const hasOpt = Array.from(els.setHlsConcurrency.options).some((o) => o.value === targetHls);
+    els.setHlsConcurrency.value = hasOpt ? targetHls : '16';
+  }
+  if (els.setYtDlpFragments) els.setYtDlpFragments.value = String(currentSettings.ytDlpFragments || 8);
+  if (els.setMultiPartEnabled) els.setMultiPartEnabled.checked = currentSettings.multiPartEnabled !== false;
+  if (els.setMultiPartConns) {
+    els.setMultiPartConns.value = String(currentSettings.multiPartConnections || 6);
+    els.setMultiPartConns.disabled = currentSettings.multiPartEnabled === false;
+  }
+  if (els.setRateLimit) els.setRateLimit.value = currentSettings.rateLimit || '';
+  if (els.setUseAria2c) els.setUseAria2c.checked = Boolean(currentSettings.useAria2c);
+  updateAria2cStatusText();
+
+  if (els.setDefaultQuality) els.setDefaultQuality.value = currentSettings.defaultQuality || 'best';
+  if (els.setFilenameTemplate) els.setFilenameTemplate.value = currentSettings.filenameTemplate || 'domain_title_time';
+  if (els.setCustomSubfolder && document.activeElement !== els.setCustomSubfolder) {
+    els.setCustomSubfolder.value = currentSettings.customSubfolder || '';
+  }
+
+  if (els.setPillPosition) els.setPillPosition.value = currentSettings.pillPosition || 'top-right';
+  if (els.setPillOpacity) els.setPillOpacity.value = String(currentSettings.pillOpacity ?? 0.65);
+  if (els.setMinDimension) els.setMinDimension.value = String(currentSettings.minDimension || 48);
+  if (els.setShowHighlightBox) els.setShowHighlightBox.checked = currentSettings.showHighlightBox !== false;
+  if (els.setShowToasts) els.setShowToasts.checked = currentSettings.showToasts !== false;
+  if (els.setHotkeyEnabled) els.setHotkeyEnabled.checked = currentSettings.hotkeyEnabled !== false;
+  if (els.setHotkeyCombo) {
+    els.setHotkeyCombo.value = currentSettings.hotkeyCombo || 'Alt+D';
+    els.setHotkeyCombo.disabled = currentSettings.hotkeyEnabled === false;
+  }
+  if (els.setBridgeUrl && document.activeElement !== els.setBridgeUrl) {
+    els.setBridgeUrl.value = currentSettings.bridgeUrl || 'http://127.0.0.1:17890';
+  }
+
+  const host = getActiveTabHostname();
+  const disabledList = Array.isArray(currentSettings.disabledDomains) ? currentSettings.disabledDomains : [];
+  const isCurrentDisabled = Boolean(host && disabledList.includes(host));
+  if (els.toggleCurrentSiteBtn) {
+    if (!host) {
+      els.toggleCurrentSiteBtn.disabled = true;
+      els.toggleCurrentSiteBtn.textContent = 'Trang hệ thống';
+    } else {
+      els.toggleCurrentSiteBtn.disabled = false;
+      els.toggleCurrentSiteBtn.textContent = isCurrentDisabled ? `Bật lại trên ${host}` : `Tắt trên ${host}`;
+      els.toggleCurrentSiteBtn.classList.toggle('danger', !isCurrentDisabled);
+    }
+  }
+
+  if (els.disabledDomainsList) {
+    els.disabledDomainsList.textContent = '';
+    if (disabledList.length === 0) {
+      const empty = document.createElement('span');
+      empty.className = 'domain-empty';
+      empty.textContent = 'Chưa có tên miền nào bị loại trừ.';
+      els.disabledDomainsList.appendChild(empty);
+    } else {
+      for (const dom of disabledList) {
+        const chip = document.createElement('span');
+        chip.className = 'domain-chip';
+        const lbl = document.createElement('span');
+        lbl.textContent = dom;
+        const rm = document.createElement('button');
+        rm.type = 'button';
+        rm.textContent = '×';
+        rm.title = `Bỏ loại trừ ${dom}`;
+        rm.addEventListener('click', () => {
+          const nextList = disabledList.filter((d) => d !== dom);
+          saveSettingsPatch({ disabledDomains: nextList }, `Đã bật lại SmartHover trên ${dom}`);
+        });
+        chip.appendChild(lbl);
+        chip.appendChild(rm);
+        els.disabledDomainsList.appendChild(chip);
+      }
+    }
+  }
+}
+
+function wireSettingsEvents() {
+  const SPEED_PRESETS = {
+    safe: { speedProfile: 'safe', hlsConcurrency: 8, ytDlpFragments: 6, multiPartConnections: 4 },
+    balanced: { speedProfile: 'balanced', hlsConcurrency: 16, ytDlpFragments: 8, multiPartConnections: 6 },
+    turbo: { speedProfile: 'turbo', hlsConcurrency: 24, ytDlpFragments: 16, multiPartConnections: 8 },
+  };
+
+  for (const btn of els.speedPresetBtns) {
+    btn.addEventListener('click', () => {
+      const prof = btn.dataset.profile || 'balanced';
+      const preset = SPEED_PRESETS[prof] || SPEED_PRESETS.balanced;
+      saveSettingsPatch(preset, `Đã chọn chế độ tốc độ: ${btn.textContent.trim()}`);
+    });
+  }
+
+  if (els.setHlsConcurrency) {
+    els.setHlsConcurrency.addEventListener('change', () => {
+      saveSettingsPatch({ hlsConcurrency: parseInt(els.setHlsConcurrency.value, 10) || 16 });
+    });
+  }
+  if (els.setYtDlpFragments) {
+    els.setYtDlpFragments.addEventListener('change', () => {
+      saveSettingsPatch({ ytDlpFragments: parseInt(els.setYtDlpFragments.value, 10) || 8 });
+    });
+  }
+  if (els.setMultiPartEnabled) {
+    els.setMultiPartEnabled.addEventListener('change', () => {
+      saveSettingsPatch({ multiPartEnabled: els.setMultiPartEnabled.checked });
+    });
+  }
+  if (els.setMultiPartConns) {
+    els.setMultiPartConns.addEventListener('change', () => {
+      saveSettingsPatch({ multiPartConnections: parseInt(els.setMultiPartConns.value, 10) || 6 });
+    });
+  }
+  if (els.setRateLimit) {
+    els.setRateLimit.addEventListener('change', () => {
+      saveSettingsPatch({ rateLimit: els.setRateLimit.value });
+    });
+  }
+  if (els.setUseAria2c) {
+    els.setUseAria2c.addEventListener('change', () => {
+      saveSettingsPatch({ useAria2c: els.setUseAria2c.checked });
+    });
+  }
+  if (els.setDefaultQuality) {
+    els.setDefaultQuality.addEventListener('change', () => {
+      saveSettingsPatch({ defaultQuality: els.setDefaultQuality.value });
+      render();
+    });
+  }
+  if (els.setFilenameTemplate) {
+    els.setFilenameTemplate.addEventListener('change', () => {
+      saveSettingsPatch({ filenameTemplate: els.setFilenameTemplate.value });
+    });
+  }
+  if (els.setCustomSubfolder) {
+    els.setCustomSubfolder.addEventListener('change', () => {
+      saveSettingsPatch({ customSubfolder: els.setCustomSubfolder.value.trim() }, 'Đã cập nhật thư mục lưu tệp.');
+    });
+  }
+  if (els.setPillPosition) {
+    els.setPillPosition.addEventListener('change', () => {
+      saveSettingsPatch({ pillPosition: els.setPillPosition.value });
+    });
+  }
+  if (els.setPillOpacity) {
+    els.setPillOpacity.addEventListener('change', () => {
+      saveSettingsPatch({ pillOpacity: parseFloat(els.setPillOpacity.value) || 0.65 });
+    });
+  }
+  if (els.setMinDimension) {
+    els.setMinDimension.addEventListener('change', () => {
+      saveSettingsPatch({ minDimension: parseInt(els.setMinDimension.value, 10) || 48 });
+    });
+  }
+  if (els.setShowHighlightBox) {
+    els.setShowHighlightBox.addEventListener('change', () => {
+      saveSettingsPatch({ showHighlightBox: els.setShowHighlightBox.checked });
+    });
+  }
+  if (els.setShowToasts) {
+    els.setShowToasts.addEventListener('change', () => {
+      saveSettingsPatch({ showToasts: els.setShowToasts.checked });
+    });
+  }
+  if (els.setHotkeyEnabled) {
+    els.setHotkeyEnabled.addEventListener('change', () => {
+      saveSettingsPatch({ hotkeyEnabled: els.setHotkeyEnabled.checked });
+    });
+  }
+  if (els.setHotkeyCombo) {
+    els.setHotkeyCombo.addEventListener('change', () => {
+      saveSettingsPatch({ hotkeyCombo: els.setHotkeyCombo.value });
+    });
+  }
+
+  if (els.toggleCurrentSiteBtn) {
+    els.toggleCurrentSiteBtn.addEventListener('click', () => {
+      const host = getActiveTabHostname();
+      if (!host) return;
+      const list = Array.isArray(currentSettings.disabledDomains) ? [...currentSettings.disabledDomains] : [];
+      const idx = list.indexOf(host);
+      if (idx >= 0) {
+        list.splice(idx, 1);
+        saveSettingsPatch({ disabledDomains: list }, `Đã bật lại SmartHover trên ${host}`);
+      } else {
+        list.push(host);
+        saveSettingsPatch({ disabledDomains: list }, `Đã tắt SmartHover Hover trên ${host}`);
+      }
+    });
+  }
+
+  const addManualDomain = () => {
+    if (!els.addDomainInput) return;
+    const raw = els.addDomainInput.value.trim();
+    if (!raw) return;
+    const parts = raw.split(/[,\s]+/).map((s) => s.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '')).filter(Boolean);
+    if (parts.length === 0) return;
+    const list = Array.isArray(currentSettings.disabledDomains) ? [...currentSettings.disabledDomains] : [];
+    for (const p of parts) {
+      if (!list.includes(p)) list.push(p);
+    }
+    els.addDomainInput.value = '';
+    saveSettingsPatch({ disabledDomains: list }, `Đã thêm ${parts.join(', ')} vào danh sách loại trừ.`);
+  };
+  if (els.addDomainBtn) els.addDomainBtn.addEventListener('click', addManualDomain);
+  if (els.addDomainInput) {
+    els.addDomainInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        addManualDomain();
+      }
+    });
+  }
+
+  if (els.testBridgeBtn) {
+    els.testBridgeBtn.addEventListener('click', async () => {
+      const rawUrl = els.setBridgeUrl ? els.setBridgeUrl.value.trim() : 'http://127.0.0.1:17890';
+      els.testBridgeBtn.disabled = true;
+      els.testBridgeBtn.textContent = '...';
+      await saveSettingsPatch({ bridgeUrl: rawUrl });
+      const h = await refreshBridgeHealth(true);
+      if (h && h.online) {
+        showNotice(`Kết nối Bridge v${h.version || '1.1.0'} thành công (${h.hasYtDlp ? 'yt-dlp OK' : 'thiếu yt-dlp'}, ${h.hasFfmpeg ? 'FFmpeg OK' : 'thiếu FFmpeg'})`, 'success');
+      } else {
+        showNotice(`Không kết nối được Bridge tại ${currentSettings.bridgeUrl} (${(h && h.reason) || 'offline'})`, 'error');
+      }
+      els.testBridgeBtn.disabled = false;
+      els.testBridgeBtn.textContent = 'Kiểm tra';
+    });
+  }
+
+  if (els.exportSettingsBtn) {
+    els.exportSettingsBtn.addEventListener('click', () => {
+      try {
+        const blob = new Blob([JSON.stringify(currentSettings, null, 2)], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'smarthover-settings.json';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 3000);
+        showNotice('Đã xuất cấu hình ra tệp smarthover-settings.json', 'success');
+      } catch (err) {
+        showNotice('Không thể xuất cấu hình JSON.', 'error');
+      }
+    });
+  }
+
+  if (els.importSettingsBtn && els.importSettingsFile) {
+    els.importSettingsBtn.addEventListener('click', () => els.importSettingsFile.click());
+    els.importSettingsFile.addEventListener('change', async () => {
+      const file = els.importSettingsFile.files && els.importSettingsFile.files[0];
+      els.importSettingsFile.value = '';
+      if (!file) return;
+      try {
+        const text = await file.text();
+        const parsed = JSON.parse(text);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          throw new Error('Định dạng JSON không hợp lệ.');
+        }
+        await saveSettingsPatch(parsed, 'Đã nhập cài đặt thành công!');
+      } catch (err) {
+        showNotice(`Lỗi nhập JSON: ${(err && err.message) || 'Tệp không hợp lệ'}`, 'error');
+      }
+    });
+  }
+
+  if (els.resetSettingsBtn) {
+    els.resetSettingsBtn.addEventListener('click', async () => {
+      await saveSettingsPatch({ ...defaultSettingsSnapshot }, 'Đã khôi phục toàn bộ cài đặt về mặc định.');
+      await refreshBridgeHealth(true);
+    });
   }
 }
 
@@ -1012,7 +1424,7 @@ function createMediaCard(item) {
       if (res && res.ok) {
         dlBtn.classList.add('success');
         setSvgIcon(dlBtn, ICON_CHECK);
-        if (isHlsItem(item)) {
+        if (isHlsItem(item) && !res.viaBridge) {
           showNotice(`Đã ghép và tải xuống: ${res.filename || 'video HLS'}`, 'success');
         }
       } else {
@@ -1110,14 +1522,19 @@ function createYouTubeQuickBar() {
   const vidBtn = document.createElement('button');
   vidBtn.type = 'button';
   vidBtn.className = 'yt-chip-btn';
+  vidBtn.dataset.ytMainBtn = videoId;
+  const defQ = currentSettings.defaultQuality && currentSettings.defaultQuality !== 'audio'
+    ? currentSettings.defaultQuality
+    : 'best';
+  const qLabel = defQ === 'best' ? 'Best' : `${defQ}p`;
   vidBtn.disabled = Boolean(isRunningThisVideo);
   vidBtn.textContent = isRunningThisVideo
     ? (activePopupBridgeJob.state === 'merging' ? 'Ghép...' : `${Math.round(activePopupBridgeJob.percent || 0)}%`)
-    : '⬇ Tải MP4 (1080p)';
-  vidBtn.title = 'Tải video YouTube chất lượng cao nhất (có tiếng) qua Local Bridge';
+    : `⬇ Tải MP4 (${qLabel})`;
+  vidBtn.title = `Tải video YouTube chất lượng ${qLabel} (có tiếng) qua Local Bridge`;
   vidBtn.addEventListener('click', async () => {
     vidBtn.disabled = true;
-    await triggerYouTubeBridgeDownload(videoId, 'best');
+    await triggerYouTubeBridgeDownload(videoId, defQ);
     if (!activePopupBridgeJob) {
       vidBtn.disabled = false;
     }
@@ -1232,35 +1649,8 @@ function render() {
 }
 
 // ---------------------------------------------------------------------------
-// Event Wiring & Initialization
+// Live Capture Button Helpers & In-Place Progress Updates
 // ---------------------------------------------------------------------------
-
-async function init() {
-  // Load persisted hoverEnabled setting
-  try {
-    const stored = await browser.storage.local.get(['hoverEnabled']);
-    els.hoverToggle.checked = stored.hoverEnabled !== false;
-  } catch (_) {
-    els.hoverToggle.checked = true;
-  }
-
-  els.hoverToggle.addEventListener('change', async () => {
-    const enabled = els.hoverToggle.checked;
-    try {
-      await browser.storage.local.set({ hoverEnabled: enabled });
-    } catch (_) {
-      // Ignore
-    }
-  });
-
-  els.rescanBtn.addEventListener('click', () => {
-    refreshBridgeHealth();
-    scanActiveTab();
-  });
-
-  if (els.bridgeStatus) {
-    els.bridgeStatus.addEventListener('click', () => refreshBridgeHealth());
-  }
 
 function renderLiveRecButton() {
   if (!els.liveRecBtn || !els.liveRecLabel) return;
@@ -1311,7 +1701,60 @@ async function refreshLiveCaptureState() {
   } catch (_) {}
 }
 
-// Listen for live Local Bridge & Live Capture progress updates from background.js
+function updateYouTubeBarProgressInPlace() {
+  const bar = els.mediaList && els.mediaList.querySelector('.yt-bar');
+  if (!bar) return;
+  const sub = bar.querySelector('.yt-bar-sub');
+  const mainBtn = bar.querySelector('[data-yt-main-btn]');
+  if (!sub || !mainBtn) return;
+  const vidId = mainBtn.dataset.ytMainBtn || '';
+  const isRunning = Boolean(
+    activePopupBridgeJob &&
+      activePopupBridgeJob.videoId === vidId &&
+      (activePopupBridgeJob.state === 'downloading' || activePopupBridgeJob.state === 'merging')
+  );
+  if (isRunning) {
+    const spd = activePopupBridgeJob.speedText ? ` • ${activePopupBridgeJob.speedText}` : '';
+    sub.textContent = activePopupBridgeJob.state === 'merging'
+      ? 'Local Bridge đang ghép hình + tiếng MP4...'
+      : `Local Bridge đang tải: ${Math.round(activePopupBridgeJob.percent || 0)}%${spd}`;
+    mainBtn.disabled = true;
+    mainBtn.textContent = activePopupBridgeJob.state === 'merging' ? 'Ghép...' : `${Math.round(activePopupBridgeJob.percent || 0)}%`;
+  } else {
+    const defQ = currentSettings.defaultQuality && currentSettings.defaultQuality !== 'audio'
+      ? currentSettings.defaultQuality
+      : 'best';
+    const qLabel = defQ === 'best' ? 'Best' : `${defQ}p`;
+    sub.textContent = bridgeHealth.online && bridgeHealth.hasYtDlp
+      ? 'Local Bridge sẵn sàng — bấm 1 nút để tải MP4 1080p/Best có đầy đủ âm thanh'
+      : 'Chưa bật Local Bridge — bấm tải sẽ tự copy lệnh yt-dlp (chạy companion/start-bridge)';
+    mainBtn.disabled = false;
+    mainBtn.textContent = `⬇ Tải MP4 (${qLabel})`;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Event Wiring & Initialization
+// ---------------------------------------------------------------------------
+
+async function init() {
+  await loadSettingsFromBackground();
+
+  els.hoverToggle.addEventListener('change', async () => {
+    const enabled = els.hoverToggle.checked;
+    await saveSettingsPatch({ hoverEnabled: enabled });
+  });
+
+  els.rescanBtn.addEventListener('click', () => {
+    refreshBridgeHealth(true);
+    scanActiveTab();
+  });
+
+  if (els.bridgeStatus) {
+    els.bridgeStatus.addEventListener('click', () => refreshBridgeHealth(true));
+  }
+
+  // Listen for live Local Bridge & Live Capture progress updates from background.js
   browser.runtime.onMessage.addListener((msg) => {
     if (!msg) return;
 
@@ -1343,6 +1786,7 @@ async function refreshLiveCaptureState() {
       videoId: msg.videoId,
       state: msg.state,
       percent: msg.percent || 0,
+      speedText: msg.speedText || '',
       filename: msg.filename || '',
       error: msg.error || '',
     };
@@ -1351,7 +1795,7 @@ async function refreshLiveCaptureState() {
         msg.viaInPageHls
           ? 'Đang tải HLS qua Service Worker của trang → ghép FFmpeg...'
           : msg.viaInPageRange
-            ? 'Đang tải tuần tự Range 2MB trực tiếp trong trang...'
+            ? 'Đang tải đa luồng Range trực tiếp trong trang...'
             : 'Chuyển chế độ Firefox (tải phân đoạn → ghép FFmpeg)...',
         'warn'
       );
@@ -1384,8 +1828,11 @@ async function refreshLiveCaptureState() {
       );
       activePopupBridgeJob = null;
     }
-    render();
-    refreshManagedJobs();
+    // Update YouTube bar in-place (avoids recreating all media cards & thumbnails on every tick!)
+    updateYouTubeBarProgressInPlace();
+    if (currentView === 'downloads' || msg.state === 'done' || msg.state === 'error' || msg.state === 'switching') {
+      refreshManagedJobs();
+    }
   });
 
   if (els.viewMediaBtn) {
@@ -1394,6 +1841,19 @@ async function refreshLiveCaptureState() {
   if (els.viewDownloadsBtn) {
     els.viewDownloadsBtn.addEventListener('click', () => setPopupView('downloads'));
   }
+  if (els.viewSettingsBtn) {
+    els.viewSettingsBtn.addEventListener('click', () => setPopupView('settings'));
+  }
+  if (els.clearHistoryBtn) {
+    els.clearHistoryBtn.addEventListener('click', async () => {
+      els.clearHistoryBtn.disabled = true;
+      await browser.runtime.sendMessage({ type: 'CLEAR_MANAGED_HISTORY' }).catch(() => {});
+      await refreshManagedJobs();
+      showNotice('Đã xóa toàn bộ lịch sử tải xuống.', 'success');
+      els.clearHistoryBtn.disabled = false;
+    });
+  }
+  wireSettingsEvents();
   if (els.updateYtDlpBtn) {
     els.updateYtDlpBtn.addEventListener('click', async () => {
       els.updateYtDlpBtn.disabled = true;
@@ -1419,7 +1879,7 @@ async function refreshLiveCaptureState() {
     els.toggleLogsBtn.addEventListener('click', async () => {
       logsPanelOpen = !logsPanelOpen;
       if (els.bridgeLogPanel) els.bridgeLogPanel.classList.toggle('hidden', !logsPanelOpen);
-      els.toggleLogsBtn.textContent = logsPanelOpen ? 'Ẩn Log Bridge' : 'Xem Log Bridge';
+      els.toggleLogsBtn.textContent = logsPanelOpen ? 'Ẩn Log' : 'Log';
       if (logsPanelOpen) {
         await fetchBridgeLogs();
       }
@@ -1437,7 +1897,7 @@ async function refreshLiveCaptureState() {
         els.copyLogsBtn.textContent = '✓ Đã copy';
         setTimeout(() => {
           els.copyLogsBtn.classList.remove('success');
-          els.copyLogsBtn.textContent = 'Copy Log';
+          els.copyLogsBtn.textContent = 'Copy';
         }, 1500);
       } catch (_) {
         showNotice('Không thể copy log Bridge vào clipboard.', 'error');
@@ -1499,6 +1959,7 @@ async function refreshLiveCaptureState() {
 
   await Promise.all([refreshBridgeHealth(), scanActiveTab(), refreshManagedJobs()]);
   await refreshLiveCaptureState();
+  renderSettingsUI();
 }
 
 init();

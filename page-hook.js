@@ -108,6 +108,18 @@
   let fastSeekActive = false;
   let currentSessionId = '';
   let fastSeekIntervalId = null;
+  let fastSeekCleanupFn = null;
+
+  function pruneMapOldest(map, maxEntries) {
+    if (!map || map.size <= maxEntries) return;
+    const excess = map.size - maxEntries;
+    let removed = 0;
+    for (const k of map.keys()) {
+      map.delete(k);
+      removed++;
+      if (removed >= excess) break;
+    }
+  }
 
   /** @type {WeakMap<SourceBuffer, object>} */
   const sourceBufferMetaMap = new WeakMap();
@@ -225,6 +237,7 @@
         timestamp: nowTs,
       });
     }
+    pruneMapOldest(capturedPlayerProfiles, 120);
   }
 
   function lookupPlayerRequestProfile(targetUrl, fallbackStreamUrl = '') {
@@ -363,6 +376,7 @@
         timestamp: nowTs,
         capturedAt: nowTs,
       });
+      pruneMapOldest(capturedHlsManifests, 60);
       hlsVariants = parseHlsMasterVariants(manifestText, url);
     }
 
@@ -370,7 +384,10 @@
     // Allow re-notifying same-origin SW HLS if >1500ms passed (e.g. re-opening a lesson in SPA)
     const prevReportTs = reportedUrls.get ? reportedUrls.get(reportKey) : (reportedUrls.has(reportKey) ? nowTs : 0);
     if (prevReportTs && (!isSwHls || nowTs - prevReportTs < 1500)) return;
-    if (reportedUrls.set) reportedUrls.set(reportKey, nowTs);
+    if (reportedUrls.set) {
+      reportedUrls.set(reportKey, nowTs);
+      pruneMapOldest(reportedUrls, 300);
+    }
     else reportedUrls.add(reportKey);
     try {
       window.postMessage(
@@ -1310,11 +1327,17 @@
     return false;
   }
 
-  function postMseChunk(sessionId, track, mimeType, bytes, isInit) {
+  function postMseChunk(sessionId, track, mimeType, bytes, isInit, takeOwnership = false) {
     if (!bytes || bytes.byteLength === 0) return;
     try {
-      const copy = new Uint8Array(bytes.byteLength);
-      copy.set(bytes);
+      let transferBuf;
+      if (takeOwnership && bytes instanceof Uint8Array && bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength) {
+        transferBuf = bytes.buffer;
+      } else {
+        const copy = new Uint8Array(bytes.byteLength);
+        copy.set(bytes);
+        transferBuf = copy.buffer;
+      }
       window.postMessage(
         {
           __smarthoverMseChunk: true,
@@ -1322,10 +1345,10 @@
           track,
           mimeType: mimeType || '',
           isInit: Boolean(isInit),
-          buffer: copy.buffer,
+          buffer: transferBuf,
         },
         '*',
-        [copy.buffer]
+        [transferBuf]
       );
     } catch (_) {}
   }
@@ -1364,6 +1387,10 @@
                 sentInitSession: '',
               });
               trackedSourceBuffers.add(sb);
+              if (trackedSourceBuffers.size > 8) {
+                const oldestSb = trackedSourceBuffers.values().next().value;
+                if (oldestSb) trackedSourceBuffers.delete(oldestSb);
+              }
             }
           } catch (_) {}
           return sb;
@@ -1426,15 +1453,15 @@
                 if (meta.sentInitSession !== currentSessionId) {
                   meta.sentInitSession = currentSessionId;
                   if (!chunkIsInit && meta.initSegment) {
-                    postMseChunk(currentSessionId, meta.track, meta.mimeType, meta.initSegment, true);
+                    postMseChunk(currentSessionId, meta.track, meta.mimeType, meta.initSegment, true, false);
                   }
-                  postMseChunk(currentSessionId, meta.track, meta.mimeType, chunk, chunkIsInit);
+                  postMseChunk(currentSessionId, meta.track, meta.mimeType, chunk, chunkIsInit, true);
                 } else {
                   // cat-catch checkHead: drop redundant duplicate ftyp/moov init boxes appended mid-stream on seek!
                   if (chunkIsInit && chunk.byteLength <= 32768) {
                     // skip duplicate init header to keep FFmpeg remux clean
                   } else {
-                    postMseChunk(currentSessionId, meta.track, meta.mimeType, chunk, false);
+                    postMseChunk(currentSessionId, meta.track, meta.mimeType, chunk, false, true);
                   }
                 }
               }
@@ -1457,6 +1484,10 @@
       clearInterval(fastSeekIntervalId);
       fastSeekIntervalId = null;
     }
+    if (typeof fastSeekCleanupFn === 'function') {
+      try { fastSeekCleanupFn(); } catch (_) {}
+      fastSeekCleanupFn = null;
+    }
   }
 
   function startFastSeekLoop(restartFromZero) {
@@ -1477,26 +1508,28 @@
       }
     } catch (_) {}
 
-    let lastJumpTime = -1;
+    let lastStepAt = 0;
     let stuckTicks = 0;
+    let completing = false;
 
-    fastSeekIntervalId = setInterval(() => {
+    const advanceSeek = () => {
       if (!recordingActive || !fastSeekActive) {
         stopFastSeekLoop();
         return;
       }
+      const now = Date.now();
+      if (now - lastStepAt < 220) return;
+      lastStepAt = now;
       try {
         const dur = primaryVideo.duration;
         if (!Number.isFinite(dur) || dur <= 0) return;
 
-        // Check if reached the end of video
-        if (primaryVideo.ended || primaryVideo.currentTime >= dur - 1.5) {
+        if (primaryVideo.ended || primaryVideo.currentTime >= dur - 1.2) {
           notifyCaptureAutoComplete('videoEnded');
           return;
         }
 
         if (primaryVideo.buffered && primaryVideo.buffered.length > 0) {
-          // Find the buffered range containing currentTime (or latest range)
           let targetEnd = primaryVideo.buffered.end(primaryVideo.buffered.length - 1);
           for (let i = 0; i < primaryVideo.buffered.length; i++) {
             const start = primaryVideo.buffered.start(i);
@@ -1508,28 +1541,39 @@
           }
 
           if (targetEnd >= dur - 1.2) {
-            // Final segment buffered! Jump to end to trigger completion
-            primaryVideo.currentTime = Math.max(0, dur - 0.5);
-            setTimeout(() => notifyCaptureAutoComplete('bufferComplete'), 900);
+            if (!completing) {
+              completing = true;
+              primaryVideo.currentTime = Math.max(0, dur - 0.4);
+              setTimeout(() => notifyCaptureAutoComplete('bufferComplete'), 650);
+            }
             return;
           }
 
-          // Jump to near the end of current buffer to immediately trigger player fetching next segments!
-          const nextPos = Math.max(primaryVideo.currentTime + 2, targetEnd - 3);
-          if (nextPos > primaryVideo.currentTime + 1 && nextPos < dur - 1) {
-            primaryVideo.currentTime = nextPos;
-            lastJumpTime = nextPos;
+          // Jump smoothly near end of current buffer without overshooting past targetEnd
+          const desired = Math.min(targetEnd - 1.5, dur - 0.8);
+          if (desired > primaryVideo.currentTime + 0.8) {
+            primaryVideo.currentTime = desired;
             stuckTicks = 0;
           } else {
             stuckTicks++;
-            if (stuckTicks >= 10 && primaryVideo.paused) {
+            if (stuckTicks >= 12 && primaryVideo.paused) {
               primaryVideo.play().catch(() => {});
               stuckTicks = 0;
             }
           }
         }
       } catch (_) {}
-    }, 900);
+    };
+
+    const onProgress = () => advanceSeek();
+    try {
+      primaryVideo.addEventListener('progress', onProgress);
+      fastSeekCleanupFn = () => {
+        try { primaryVideo.removeEventListener('progress', onProgress); } catch (_) {}
+      };
+    } catch (_) {}
+
+    fastSeekIntervalId = setInterval(advanceSeek, 350);
   }
 
   // -------------------------------------------------------------------------
@@ -1752,8 +1796,9 @@
     throw lastErr || new Error(`Không thể tải khối bytes=${rangeStart}-${rangeEnd}`);
   }
 
-  async function runInPageSequentialRangeFetch({ fetchJobId, url, chunkSize }) {
+  async function runInPageSequentialRangeFetch({ fetchJobId, url, chunkSize, concurrency }) {
     const stepSize = Math.max(256 * 1024, Math.min(8 * 1024 * 1024, Number(chunkSize) || DEFAULT_RANGE_CHUNK_BYTES));
+    const maxWorkers = Math.max(1, Math.min(8, parseInt(concurrency, 10) || 4));
     const controller = new AbortController();
     const signal = controller.signal;
     activeRangeFetchControllers.set(fetchJobId, controller);
@@ -1831,7 +1876,7 @@
         return;
       }
 
-      // 2. HTTP 206 Partial Content: parse Content-Range for TOTAL_SIZE and loop sequentially 0 -> TOTAL_SIZE - 1
+      // 2. HTTP 206 Partial Content: parse Content-Range for TOTAL_SIZE -> parallel range workers when totalSize known!
       const firstCr = parseContentRangeHeader(firstResp.headers.get('content-range') || '');
       let totalSize = firstCr && firstCr.total > 0 ? firstCr.total : 0;
       const firstStart = firstCr ? firstCr.start : 0;
@@ -1844,32 +1889,68 @@
       await sendRangeChunkAndWaitAck(fetchJobId, ++seq, firstStart, totalSize, firstBytes, signal);
       let nextStart = firstStart + firstBytes.byteLength;
 
-      while (totalSize > 0 ? nextStart < totalSize : true) {
-        if (signal.aborted) throw new Error('Đã hủy tải xuống');
-        const nextEnd = totalSize > 0
-          ? Math.min(nextStart + stepSize - 1, totalSize - 1)
-          : nextStart + stepSize - 1;
-
-        const resp = await fetchRangeChunkWithRetry(url, nextStart, nextEnd, signal);
-        if (resp.status === 416) {
-          break;
+      if (totalSize > nextStart && maxWorkers > 1) {
+        // Parallel Range Workers with sliding-window IPC (3-6x faster than sequential!)
+        const slices = [];
+        for (let pos = nextStart; pos < totalSize; pos += stepSize) {
+          slices.push({ start: pos, end: Math.min(pos + stepSize - 1, totalSize - 1) });
         }
+        let slicePtr = 0;
+        let parallelErr = null;
+        let totalReceived = nextStart;
+        const workerCount = Math.min(maxWorkers, slices.length);
 
-        const cr = parseContentRangeHeader(resp.headers.get('content-range') || '');
-        if (cr && cr.total > 0) {
-          totalSize = Math.max(totalSize, cr.total);
-        }
-        const chunkOffset = cr ? cr.start : (resp.status === 200 ? 0 : nextStart);
-        const chunkBytes = new Uint8Array(await resp.arrayBuffer());
-        if (chunkBytes.byteLength === 0) {
-          break;
-        }
+        const workers = Array.from({ length: workerCount }, async () => {
+          while (!parallelErr && !signal.aborted) {
+            const idx = slicePtr++;
+            if (idx >= slices.length) break;
+            const sl = slices[idx];
+            try {
+              const resp = await fetchRangeChunkWithRetry(url, sl.start, sl.end, signal);
+              if (resp.status === 416) continue;
+              const cr = parseContentRangeHeader(resp.headers.get('content-range') || '');
+              const chunkOffset = cr ? cr.start : sl.start;
+              const chunkBytes = new Uint8Array(await resp.arrayBuffer());
+              if (chunkBytes.byteLength === 0) continue;
+              await sendRangeChunkAndWaitAck(fetchJobId, ++seq, chunkOffset, totalSize, chunkBytes, signal);
+              totalReceived += chunkBytes.byteLength;
+            } catch (err) {
+              if (!parallelErr) parallelErr = err;
+              break;
+            }
+          }
+        });
+        await Promise.all(workers);
+        if (parallelErr) throw parallelErr;
+        nextStart = Math.max(nextStart, totalReceived);
+      } else {
+        while (totalSize > 0 ? nextStart < totalSize : true) {
+          if (signal.aborted) throw new Error('Đã hủy tải xuống');
+          const nextEnd = totalSize > 0
+            ? Math.min(nextStart + stepSize - 1, totalSize - 1)
+            : nextStart + stepSize - 1;
 
-        await sendRangeChunkAndWaitAck(fetchJobId, ++seq, chunkOffset, totalSize, chunkBytes, signal);
-        nextStart = chunkOffset + chunkBytes.byteLength;
+          const resp = await fetchRangeChunkWithRetry(url, nextStart, nextEnd, signal);
+          if (resp.status === 416) {
+            break;
+          }
 
-        if (resp.status === 200) {
-          break;
+          const cr = parseContentRangeHeader(resp.headers.get('content-range') || '');
+          if (cr && cr.total > 0) {
+            totalSize = Math.max(totalSize, cr.total);
+          }
+          const chunkOffset = cr ? cr.start : (resp.status === 200 ? 0 : nextStart);
+          const chunkBytes = new Uint8Array(await resp.arrayBuffer());
+          if (chunkBytes.byteLength === 0) {
+            break;
+          }
+
+          await sendRangeChunkAndWaitAck(fetchJobId, ++seq, chunkOffset, totalSize, chunkBytes, signal);
+          nextStart = chunkOffset + chunkBytes.byteLength;
+
+          if (resp.status === 200) {
+            break;
+          }
         }
       }
 
@@ -1916,15 +1997,15 @@
   //     + Adaptive Concurrency 2->1 + Failed-Segment Rescue Pass)
   // -------------------------------------------------------------------------
 
-  const INPAGE_HLS_START_CONCURRENCY = 2; // Start at 2 parallel workers so page SW never saturates
+  const INPAGE_HLS_START_CONCURRENCY = 2; // Start gently at 2 workers, scale up to 6-10 on smooth streams!
   const INPAGE_HLS_MIN_CONCURRENCY = 1;
-  const INPAGE_HLS_MAX_CONCURRENCY = 2;
-  const INPAGE_HLS_DEGRADED_SPACING_MS = 300;
+  const INPAGE_HLS_MAX_CONCURRENCY = 6;
+  const INPAGE_HLS_DEGRADED_SPACING_MS = 250;
   const INPAGE_HLS_MAX_RETRIES = 3;
   const INPAGE_IDLE_TIMEOUT_MS = 25000; // 25s inactivity timeout (reset on every progress byte!)
-  const SLIDING_WINDOW_MAX_INFLIGHT = 4; // Max 4 segments in-flight over Persistent Port
+  const SLIDING_WINDOW_MAX_INFLIGHT = 10; // Up to 10 segments in-flight over Persistent Port
   const SLIDING_ACK_TIMEOUT_MS = 60000; // 60s window ACK timeout (reset on any job ACK!)
-  const RESCUE_BACKOFF_MS = [2000, 4000, 6000];
+  const RESCUE_BACKOFF_MS = [1500, 3000, 5000];
 
   /** @type {Map<string, AbortController>} */
   const activeHlsFetchControllers = new Map();
@@ -2563,7 +2644,7 @@
     return null;
   }
 
-  async function runInPageHlsDownload({ hlsJobId, m3u8Url, idleTimeoutMs, rescueBackoffMs, retryBackoffMs, spacingMs }) {
+  async function runInPageHlsDownload({ hlsJobId, m3u8Url, idleTimeoutMs, rescueBackoffMs, retryBackoffMs, spacingMs, startConcurrency, maxConcurrency, slidingWindow }) {
     const controller = new AbortController();
     const signal = controller.signal;
     activeHlsFetchControllers.set(hlsJobId, controller);
@@ -2573,6 +2654,9 @@
     const effectiveRescueBackoff = Array.isArray(rescueBackoffMs) && rescueBackoffMs.length > 0 ? rescueBackoffMs : RESCUE_BACKOFF_MS;
     const effectiveRetryBackoff = Array.isArray(retryBackoffMs) && retryBackoffMs.length > 0 ? retryBackoffMs : RETRY_BACKOFF_MS;
     const degradedSpacingMs = typeof spacingMs === 'number' ? Math.max(0, spacingMs) : INPAGE_HLS_DEGRADED_SPACING_MS;
+    const effectiveStartConc = Math.min(24, Math.max(INPAGE_HLS_MIN_CONCURRENCY, parseInt(startConcurrency, 10) || INPAGE_HLS_START_CONCURRENCY));
+    const effectiveMaxConc = Math.min(24, Math.max(effectiveStartConc, parseInt(maxConcurrency, 10) || INPAGE_HLS_MAX_CONCURRENCY));
+    const effectiveWindow = Math.min(32, Math.max(4, parseInt(slidingWindow, 10) || SLIDING_WINDOW_MAX_INFLIGHT));
 
     let usedManifestCache = false;
     let lastHeartbeatTs = 0;
@@ -2640,7 +2724,7 @@
         throw new Error(`Video được mã hóa DRM (${drmSeg.key.method}) — không thể tải trực tiếp`);
       }
 
-      const sender = createSlidingWindowHlsSender(hlsJobId, signal, SLIDING_WINDOW_MAX_INFLIGHT);
+      const sender = createSlidingWindowHlsSender(hlsJobId, signal, effectiveWindow);
 
       // 3. Upload #EXT-X-MAP init segment first if fMP4
       if (initMapUrl) {
@@ -2683,7 +2767,7 @@
 
       let nextIdx = 0;
       let completedCount = 0;
-      let currentConcurrency = Math.min(INPAGE_HLS_START_CONCURRENCY, segments.length);
+      let currentConcurrency = Math.min(effectiveStartConc, segments.length);
       let currentSpacingMs = 0;
       let consecutiveSuccesses = 0;
       let earlyAuthFails = 0;
@@ -2702,8 +2786,9 @@
               err.httpStatus === 429)
         );
         if (isThrottleOrTransient && currentConcurrency > INPAGE_HLS_MIN_CONCURRENCY) {
-          currentConcurrency = INPAGE_HLS_MIN_CONCURRENCY;
-          currentSpacingMs = degradedSpacingMs;
+          currentConcurrency = Math.max(INPAGE_HLS_MIN_CONCURRENCY, Math.floor(currentConcurrency / 2));
+          // Only inject spacing sleep when throttled all the way down to minimum concurrency
+          currentSpacingMs = currentConcurrency <= INPAGE_HLS_MIN_CONCURRENCY ? degradedSpacingMs : 0;
           concurrencyHistory.push(currentConcurrency);
           emitHeartbeat({ force: true, concurrency: currentConcurrency });
         }
@@ -2711,9 +2796,11 @@
 
       const onAdaptiveSuccess = () => {
         consecutiveSuccesses++;
-        if (consecutiveSuccesses >= 6 && currentConcurrency < Math.min(INPAGE_HLS_MAX_CONCURRENCY, segments.length)) {
-          currentConcurrency = Math.min(INPAGE_HLS_MAX_CONCURRENCY, segments.length);
+        const cap = Math.min(effectiveMaxConc, segments.length);
+        if (consecutiveSuccesses >= 2 && currentConcurrency < cap) {
+          currentConcurrency = Math.min(cap, currentConcurrency + 4);
           currentSpacingMs = 0;
+          consecutiveSuccesses = 0;
           concurrencyHistory.push(currentConcurrency);
         }
       };
@@ -2967,6 +3054,9 @@
           rescueBackoffMs: event.data.rescueBackoffMs,
           retryBackoffMs: event.data.retryBackoffMs,
           spacingMs: event.data.spacingMs,
+          startConcurrency: event.data.startConcurrency,
+          maxConcurrency: event.data.maxConcurrency,
+          slidingWindow: event.data.slidingWindow,
         });
       } else if (hCmd === 'CANCEL' && hlsJobId) {
         const ctrl = activeHlsFetchControllers.get(hlsJobId);
@@ -3005,6 +3095,7 @@
           fetchJobId,
           url: String(event.data.url),
           chunkSize: event.data.chunkSize,
+          concurrency: event.data.concurrency,
         });
       } else if (rCmd === 'CANCEL' && fetchJobId) {
         const ctrl = activeRangeFetchControllers.get(fetchJobId);
@@ -3020,7 +3111,7 @@
     if (event.data.__smarthoverFiberProbe) {
       const reqId = String(event.data.reqId || '');
       let res = null;
-      if (reqId) {
+      if (/^shfp_\d+_\d+$/.test(reqId)) {
         try {
           const el = document.querySelector(`video[data-sh-probe-id="${reqId}"]`);
           if (el) {

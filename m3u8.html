@@ -146,10 +146,11 @@
         <label>
           Luồng tải song song
           <select id="concurrency">
-            <option value="4">4 luồng</option>
-            <option value="6" selected>6 luồng (Khuyên dùng)</option>
+            <option value="4">4 luồng (An toàn)</option>
             <option value="8">8 luồng</option>
-            <option value="12">12 luồng (Nhanh)</option>
+            <option value="12" selected>12 luồng (Khuyên dùng)</option>
+            <option value="16">16 luồng (Tăng tốc)</option>
+            <option value="24">24 luồng (Turbo ⚡)</option>
           </select>
         </label>
         <label>
@@ -164,6 +165,8 @@
 
       <div class="row">
         <button type="button" class="btn btn-green" id="downloadBtn">⬇ Tải &amp; Ghép MP4 (FFmpeg)</button>
+        <button type="button" class="btn btn-ghost hidden" id="cancelBtn">✕ Hủy tải</button>
+        <button type="button" class="btn btn-ghost hidden" id="openFolderBtn">📂 Mở thư mục</button>
         <span id="progressText" style="color: var(--muted); font-size: 12.5px;"></span>
       </div>
 

@@ -27,7 +27,7 @@ const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
 
-const BRIDGE_VERSION = '1.0.0';
+const BRIDGE_VERSION = '1.1.0';
 const HOST = '127.0.0.1';
 const PORT = 17890;
 const MAX_BODY_BYTES = 256 * 1024; // Allow larger Cookie arrays for TikTok/course sites
@@ -101,7 +101,8 @@ function parseYtDlpSpeedToBps(line) {
 function recordRemuxHistory(job, finalState, filename = '', error = '', extra = {}) {
   if (!job) return;
   const finalFile = filename || job.filename || '';
-  const finalPath = extra.filePath || job.filePath || (finalFile ? path.join(DOWNLOADS_DIR, finalFile) : '');
+  const targetDir = job.downloadsDir || DOWNLOADS_DIR;
+  const finalPath = extra.filePath || job.filePath || (finalFile ? path.join(targetDir, finalFile) : '');
   const finalSize = typeof extra.fileSize === 'number' ? extra.fileSize : (job.fileSize || 0);
   const entry = {
     id: job.id,
@@ -114,7 +115,7 @@ function recordRemuxHistory(job, finalState, filename = '', error = '', extra = 
     speedText: finalState === 'done' ? '' : (job.speedText || ''),
     filename: finalFile,
     filePath: finalState === 'done' ? finalPath : '',
-    downloadsDir: DOWNLOADS_DIR,
+    downloadsDir: targetDir,
     fileSize: finalState === 'done' ? finalSize : 0,
     error: error || job.error || '',
     createdAt: job.createdAt || Date.now(),
@@ -462,13 +463,30 @@ function validatePathInsideDownloadsDir(rawFilePath, downloadsDir = DOWNLOADS_DI
   return { ok: true, resolvedPath: candidate, isDirOnly: normCand === normBase };
 }
 
+function resolveSafeDownloadsDir(rawSubfolder = '', baseDir = DOWNLOADS_DIR) {
+  const base = path.resolve(baseDir || DOWNLOADS_DIR);
+  if (!rawSubfolder || typeof rawSubfolder !== 'string') return base;
+  const cleanedSegments = rawSubfolder
+    .replace(/\\/g, '/')
+    .split('/')
+    .map((seg) => sanitizeWindowsFilenamePart(seg, 48, ''))
+    .filter((seg) => seg && seg !== '.' && seg !== '..')
+    .slice(0, 3);
+  if (cleanedSegments.length === 0) return base;
+  const candidate = path.resolve(base, ...cleanedSegments);
+  const check = validatePathInsideDownloadsDir(candidate, base);
+  return check.ok ? check.resolvedPath : base;
+}
+
 async function refreshHealthCache() {
   const ytDlpPath = findExecutableInPath('yt-dlp') || 'yt-dlp';
   const ffmpegPath = findExecutableInPath('ffmpeg');
+  const aria2cPath = findExecutableInPath('aria2c');
 
-  const [ytDlp, ffmpeg] = await Promise.all([
+  const [ytDlp, ffmpeg, aria2c] = await Promise.all([
     checkBinaryVersion(ytDlpPath, ['--version']),
     checkBinaryVersion(ffmpegPath || 'ffmpeg', ['-version']),
+    aria2cPath ? checkBinaryVersion(aria2cPath, ['--version']) : Promise.resolve({ available: false, version: '' }),
   ]);
   const impersonate = ytDlp.available
     ? await checkYtDlpImpersonateSupport(ytDlpPath)
@@ -480,6 +498,8 @@ async function refreshHealthCache() {
     hasYtDlp: ytDlp.available,
     hasFfmpeg: ffmpeg.available,
     hasRemux: ffmpeg.available,
+    hasAria2c: aria2c.available,
+    aria2cPath: aria2c.available ? aria2cPath : '',
     hasImpersonate: impersonate.available,
     impersonateTarget: impersonate.target,
     hasOffsetWrite: true,
@@ -490,6 +510,8 @@ async function refreshHealthCache() {
     hasLogsApi: true,
     hasOpenFolder: true,
     hasUpdateYtDlp: true,
+    hasSpeedTuning: true,
+    hasSubfolderSupport: true,
     ytDlpVersion: ytDlp.version,
     ytDlpPath: ytDlp.available ? ytDlpPath : '',
     ffmpegPath: ffmpeg.available ? (ffmpegPath || '') : '',
@@ -1069,10 +1091,22 @@ function buildYtDlpArgs({
   extractorArgs = '',
   noCheckCertificates = false,
   downloadsDir = DOWNLOADS_DIR,
+  concurrentFragments = 6,
+  httpChunkSize = '',
+  rateLimit = '',
+  useAria2c = false,
 }) {
-  const outputTemplate = buildSafeOutputTemplate({ url, title, downloadsDir });
+  const safeDownloadsDir = downloadsDir || DOWNLOADS_DIR;
+  const outputTemplate = buildSafeOutputTemplate({ url, title, downloadsDir: safeDownloadsDir });
   const ffmpegLocation = (health && health.ffmpegPath) || findExecutableInPath('ffmpeg');
   const hasFfmpeg = Boolean((health && health.hasFfmpeg) || ffmpegLocation);
+  const safeFragments = Math.min(32, Math.max(1, parseInt(concurrentFragments, 10) || 6));
+  const cleanChunkSize = typeof httpChunkSize === 'string' && /^\d+[KMG]$/i.test(httpChunkSize.trim())
+    ? httpChunkSize.trim().toUpperCase()
+    : '';
+  const cleanRateLimit = typeof rateLimit === 'string' && /^\d+(?:\.\d+)?[KMG]?$/i.test(rateLimit.trim())
+    ? rateLimit.trim().toUpperCase()
+    : '';
 
   const args = [];
 
@@ -1121,11 +1155,30 @@ function buildYtDlpArgs({
     args.push('--no-check-certificates');
   }
 
-  // v5.0.0: Resilient anti-timeout flags + exact final filepath reporting via `--no-simulate --print after_move:filepath`
+  // v1.1.0 Speed Acceleration: optional http-chunk-size (bypasses YT single-stream throttle), aria2c, rate-limit
+  if (cleanChunkSize) {
+    args.push('--http-chunk-size', cleanChunkSize);
+  }
+  if (cleanRateLimit) {
+    args.push('--limit-rate', cleanRateLimit);
+  }
+  if (useAria2c && health && health.hasAria2c && !isTikTokUrl(url)) {
+    const aria2Conns = Math.min(16, Math.max(4, safeFragments));
+    args.push(
+      '--downloader',
+      'aria2c',
+      '--downloader-args',
+      `aria2c:-x ${aria2Conns} -s ${aria2Conns} -k 1M --file-allocation=none`
+    );
+  }
+
+  // v5.0.0+: Resilient anti-timeout flags + tuned fragment concurrency + exact final filepath reporting
   args.push(
     '--windows-filenames',
     '--trim-filenames',
     '120',
+    '--buffer-size',
+    '16K',
     '--socket-timeout',
     '30',
     '--retries',
@@ -1135,7 +1188,7 @@ function buildYtDlpArgs({
     '--retry-sleep',
     'fragment:exp=1:10',
     '--concurrent-fragments',
-    '6',
+    String(safeFragments),
     '--newline',
     '--no-simulate',
     '--progress',
@@ -1196,7 +1249,20 @@ function buildYtDlpArgs({
 const SSL_ERROR_RE = /(?:CERTIFICATE_VERIFY_FAILED|SSL|TLSV1_ALERT|UNABLE_TO_GET_LOCAL_ISSUER_CERT|SELF_SIGNED_CERT)/i;
 const RETRYABLE_YTDLP_ERROR_RE = /(?:HTTP Error 403|HTTP Error 401|Forbidden|Unauthorized|Sign in to confirm|age-restricted|Playback on other websites|Video unavailable|embed|SABR|nsig|player|Unable to extract|SSL|CERTIFICATE_VERIFY_FAILED|requested format is not available)/i;
 
-function startDownloadJob({ url, quality, title, headers, health, videoId = '', canonicalKey = '' }) {
+function startDownloadJob({
+  url,
+  quality,
+  title,
+  headers,
+  health,
+  videoId = '',
+  canonicalKey = '',
+  concurrentFragments = 6,
+  httpChunkSize = '',
+  rateLimit = '',
+  useAria2c = false,
+  subfolder = '',
+}) {
   pruneOldJobs();
 
   const dedupKey = canonicalKey || `${url}|${String(quality || 'best').toLowerCase()}`;
@@ -1213,8 +1279,9 @@ function startDownloadJob({ url, quality, title, headers, health, videoId = '', 
     inFlightDownloads.delete(dedupKey);
   }
 
+  const targetDownloadsDir = resolveSafeDownloadsDir(subfolder, DOWNLOADS_DIR);
   try {
-    fs.mkdirSync(DOWNLOADS_DIR, { recursive: true });
+    fs.mkdirSync(targetDownloadsDir, { recursive: true });
   } catch (err) {
     throw new Error(`Không thể truy cập thư mục Downloads: ${err.message}`);
   }
@@ -1281,7 +1348,7 @@ function startDownloadJob({ url, quality, title, headers, health, videoId = '', 
     speedText: '',
     filename: '',
     filePath: '',
-    downloadsDir: DOWNLOADS_DIR,
+    downloadsDir: targetDownloadsDir,
     fileSize: 0,
     error: '',
     errorCode: '',
@@ -1327,6 +1394,11 @@ function startDownloadJob({ url, quality, title, headers, health, videoId = '', 
       cookiesFromBrowser,
       extractorArgs,
       noCheckCertificates,
+      downloadsDir: targetDownloadsDir,
+      concurrentFragments,
+      httpChunkSize,
+      rateLimit,
+      useAria2c,
     });
 
     const stratLabel =
@@ -1537,11 +1609,11 @@ function startDownloadJob({ url, quality, title, headers, health, videoId = '', 
         releaseInFlight();
         tempCookieHandle.cleanup();
         // v5.0.0: Verify printedPath first, then fallback to ID-based resolver `[videoId]` in Downloads (90s window) for Windows Unicode safety!
-        const candidatePath = job.filePath || (job.filename ? path.join(DOWNLOADS_DIR, job.filename) : '');
+        const candidatePath = job.filePath || (job.filename ? path.join(targetDownloadsDir, job.filename) : '');
         const resolved = resolveOutputFileWithIdFallback({
           printedPath: candidatePath,
           videoId: resolvedVideoId,
-          downloadsDir: DOWNLOADS_DIR,
+          downloadsDir: targetDownloadsDir,
           startedAtMs,
           minBytes: MIN_VALID_OUTPUT_BYTES,
         });
@@ -1565,7 +1637,7 @@ function startDownloadJob({ url, quality, title, headers, health, videoId = '', 
         job.filePath = resolved.filePath;
         job.filename = resolved.filename;
         job.fileSize = resolved.fileSize;
-        job.downloadsDir = DOWNLOADS_DIR;
+        job.downloadsDir = targetDownloadsDir;
         job.errorCode = '';
         job.updatedAt = Date.now();
         console.log(`[Bridge] Hoàn tất [${jobId}]${resolved.resolvedViaFallback ? ' (ID-fallback)' : ''}: ${job.filename} (${job.fileSize} bytes)`);
@@ -1835,6 +1907,20 @@ function streamReqBodyToFile(req, filePath, flags = 'w') {
   });
 }
 
+function updateRemuxSpeed(job, bytes) {
+  if (!job || !Number.isFinite(bytes) || bytes <= 0) return;
+  const nowTs = Date.now();
+  job.bytesReceived = (job.bytesReceived || 0) + bytes;
+  job.speedWindowBytes = (job.speedWindowBytes || 0) + bytes;
+  const elapsedMs = Math.max(1, nowTs - (job.speedWindowStart || nowTs));
+  if (elapsedMs >= 500) {
+    job.speedBps = Math.round((job.speedWindowBytes * 1000) / elapsedMs);
+    job.speedText = formatSpeedBps(job.speedBps);
+    job.speedWindowStart = nowTs;
+    job.speedWindowBytes = 0;
+  }
+}
+
 async function handleRemuxInit(req, res) {
   pruneAbandonedRemuxJobs();
 
@@ -1848,9 +1934,10 @@ async function handleRemuxInit(req, res) {
 
   const jobId = createJobId();
   const tempDir = path.join(os.tmpdir(), `smarthover-${jobId}`);
+  const targetDownloadsDir = resolveSafeDownloadsDir(typeof body.subfolder === 'string' ? body.subfolder : '', DOWNLOADS_DIR);
   try {
     fs.mkdirSync(tempDir, { recursive: true });
-    fs.mkdirSync(DOWNLOADS_DIR, { recursive: true });
+    fs.mkdirSync(targetDownloadsDir, { recursive: true });
   } catch (err) {
     sendJson(res, req, 500, { ok: false, error: `Không tạo được thư mục tạm: ${err.message}` });
     return;
@@ -1891,7 +1978,7 @@ async function handleRemuxInit(req, res) {
     speedWindowBytes: 0,
     filename: '',
     filePath: '',
-    downloadsDir: DOWNLOADS_DIR,
+    downloadsDir: targetDownloadsDir,
     fileSize: 0,
     error: '',
     outExt,
@@ -1914,6 +2001,8 @@ async function handleRemuxInit(req, res) {
     segments: new Map(),
     segWriteChains: new Map(),
     writeChain: Promise.resolve(),
+    videoWriteChain: Promise.resolve(),
+    audioWriteChain: Promise.resolve(),
     cancelled: false,
     createdAt: Date.now(),
     updatedAt: Date.now(),
@@ -1982,6 +2071,8 @@ async function handleRemuxSegment(req, res, jobId, reqUrl) {
       const percent = job.totalSize > 0
         ? Math.min(100, Math.round((job.coveredBytes / job.totalSize) * 1000) / 10)
         : 0;
+      if (percent > job.percent) job.percent = Math.min(99, Math.round(percent));
+      updateRemuxSpeed(job, buf.length);
 
       sendJson(res, req, 200, {
         ok: true,
@@ -1990,6 +2081,8 @@ async function handleRemuxSegment(req, res, jobId, reqUrl) {
         coveredBytes: job.coveredBytes,
         totalSize: job.totalSize,
         percent,
+        speedBps: job.speedBps,
+        speedText: job.speedText,
         rangeCount: job.mergedRanges.length,
       });
       return;
@@ -2000,24 +2093,29 @@ async function handleRemuxSegment(req, res, jobId, reqUrl) {
     }
   }
 
-  // Buffer raw request bytes first if writing to shared sequential MSE track files so concurrent requests never interleave!
+  // Buffer raw request bytes first; use SEPARATE write chains for video & audio so dual-track uploads run in parallel!
   if (track === 'video' || track === 'audio') {
     try {
       const buf = await readRawRequestBody(req, MAX_SEGMENT_BYTES);
       const trackPath = track === 'audio' ? job.audioTrackFile : job.videoTrackFile;
 
-      // Serialize appends via job.writeChain to preserve exact MSE byte order
-      await (job.writeChain = job.writeChain.then(() => fs.promises.appendFile(trackPath, buf)));
-
-      if (track === 'audio') job.audioTrackBytes += buf.length;
-      else job.videoTrackBytes += buf.length;
+      if (track === 'audio') {
+        await (job.audioWriteChain = job.audioWriteChain.catch(() => {}).then(() => fs.promises.appendFile(trackPath, buf)));
+        job.audioTrackBytes += buf.length;
+      } else {
+        await (job.videoWriteChain = job.videoWriteChain.catch(() => {}).then(() => fs.promises.appendFile(trackPath, buf)));
+        job.videoTrackBytes += buf.length;
+      }
       job.isMseCapture = true;
+      updateRemuxSpeed(job, buf.length);
 
       sendJson(res, req, 200, {
         ok: true,
         track,
         bytes: buf.length,
         totalBytes: job.videoTrackBytes + job.audioTrackBytes,
+        speedBps: job.speedBps,
+        speedText: job.speedText,
       });
       return;
     } catch (err) {
@@ -2058,9 +2156,15 @@ async function handleRemuxSegment(req, res, jobId, reqUrl) {
       const prevChain = job.segWriteChains.get(segKey) || Promise.resolve();
       const nextChain = prevChain.catch(() => {}).then(async () => {
         if (job.cancelled) return;
-        const tmpPath = `${targetPath}.tmp_${crypto.randomBytes(4).toString('hex')}`;
-        await fs.promises.writeFile(tmpPath, finalBuf);
-        await fs.promises.rename(tmpPath, targetPath);
+        if (job.segments.has(index)) {
+          // Idempotent atomic overwrite on Rescue Pass
+          const tmpPath = `${targetPath}.tmp_${crypto.randomBytes(4).toString('hex')}`;
+          await fs.promises.writeFile(tmpPath, finalBuf);
+          await fs.promises.rename(tmpPath, targetPath);
+        } else {
+          // Fast single-syscall write on initial segment (avoids double NTFS/AV scan overhead)
+          await fs.promises.writeFile(targetPath, finalBuf);
+        }
       });
       job.segWriteChains.set(segKey, nextChain);
       await nextChain;
@@ -2079,16 +2183,7 @@ async function handleRemuxSegment(req, res, jobId, reqUrl) {
       return;
     }
 
-    const nowTs = Date.now();
-    job.bytesReceived += bytes;
-    job.speedWindowBytes += bytes;
-    const elapsedMs = Math.max(1, nowTs - (job.speedWindowStart || nowTs));
-    if (elapsedMs >= 500) {
-      job.speedBps = Math.round((job.speedWindowBytes * 1000) / elapsedMs);
-      job.speedText = formatSpeedBps(job.speedBps);
-      job.speedWindowStart = nowTs;
-      job.speedWindowBytes = 0;
-    }
+    updateRemuxSpeed(job, bytes);
 
     if (isInit) {
       job.hasInit = true;
@@ -2120,7 +2215,11 @@ async function handleRemuxFinish(req, res, jobId) {
   job.percent = 99;
   job.updatedAt = Date.now();
   try {
-    await job.writeChain;
+    await Promise.allSettled([
+      job.writeChain,
+      job.videoWriteChain || Promise.resolve(),
+      job.audioWriteChain || Promise.resolve(),
+    ]);
     if (job.segWriteChains && job.segWriteChains.size > 0) {
       await Promise.allSettled(Array.from(job.segWriteChains.values()));
     }
@@ -2129,7 +2228,8 @@ async function handleRemuxFinish(req, res, jobId) {
 
   const health = await getHealthInfo(false);
   const ffmpegBin = (health && health.ffmpegPath) || findExecutableInPath('ffmpeg') || 'ffmpeg';
-  const finalPath = resolveUniqueOutputPath(job.title, job.outExt, DOWNLOADS_DIR);
+  const targetDownloadsDir = job.downloadsDir || DOWNLOADS_DIR;
+  const finalPath = resolveUniqueOutputPath(job.title, job.outExt, targetDownloadsDir);
 
   try {
     const hasVideoTrack = job.videoTrackBytes > 0 && fs.existsSync(job.videoTrackFile);
@@ -2330,7 +2430,7 @@ async function handleRemuxFinish(req, res, jobId) {
       filename: finalName,
       filePath: finalPath,
       path: finalPath,
-      downloadsDir: DOWNLOADS_DIR,
+      downloadsDir: targetDownloadsDir,
       fileSize: finalSize,
       bytes: finalSize,
       coveredBytes: job.coveredBytes,
@@ -2356,8 +2456,11 @@ function handleRemuxCancel(req, res, jobId) {
     job.cancelled = true;
     remuxJobs.delete(jobId);
     recordRemuxHistory(job, 'error', '', 'Đã hủy tải xuống');
-    job.writeChain
-      .catch(() => {})
+    Promise.allSettled([
+      job.writeChain,
+      job.videoWriteChain || Promise.resolve(),
+      job.audioWriteChain || Promise.resolve(),
+    ])
       .finally(() => closeOffsetFd(job))
       .finally(() => cleanupRemuxTempDir(job.tempDir));
     writeBridgeLog('INFO', `REMUX_CANCEL job=${jobId}`);
@@ -2392,6 +2495,18 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && pathname === '/jobs') {
       pruneOldJobs();
       sendJson(res, req, 200, getJobsSnapshot());
+      return;
+    }
+
+    // POST /jobs/clear (clear finished/errored download history from RAM)
+    if (req.method === 'POST' && pathname === '/jobs/clear') {
+      for (const [id, j] of jobs.entries()) {
+        if (j && (j.state === 'done' || j.state === 'error')) {
+          jobs.delete(id);
+        }
+      }
+      remuxHistory.length = 0;
+      sendJson(res, req, 200, { ok: true });
       return;
     }
 
@@ -2466,6 +2581,11 @@ const server = http.createServer(async (req, res) => {
           headers,
           health,
           videoId: normalized.videoId,
+          concurrentFragments: body.concurrentFragments,
+          httpChunkSize: typeof body.httpChunkSize === 'string' ? body.httpChunkSize : '',
+          rateLimit: typeof body.rateLimit === 'string' ? body.rateLimit : '',
+          useAria2c: Boolean(body.useAria2c),
+          subfolder: typeof body.subfolder === 'string' ? body.subfolder : '',
         });
         sendJson(res, req, 200, {
           ok: true,
@@ -2565,28 +2685,53 @@ const server = http.createServer(async (req, res) => {
       }
 
       const targetPath = check.resolvedPath;
-      const targetExists = fs.existsSync(targetPath);
-      const isFile = targetExists && fs.statSync(targetPath).isFile();
+      let resolvedExisting = targetPath;
+      let targetExists = fs.existsSync(resolvedExisting);
+      if (!targetExists && rawPath && !check.isDirOnly) {
+        // Fallback: check basename directly in DOWNLOADS_DIR if moved/flattened
+        const baseCand = path.join(DOWNLOADS_DIR, path.basename(targetPath));
+        if (fs.existsSync(baseCand)) {
+          resolvedExisting = baseCand;
+          targetExists = true;
+        }
+      }
+      const isFile = targetExists && fs.statSync(resolvedExisting).isFile();
 
       try {
         if (process.platform === 'win32') {
-          // Separate '/select,' and targetPath so Node does NOT wrap '/select,' inside quotes when targetPath has spaces,
-          // and NEVER set windowsHide: true for GUI explorer.exe!
-          const args = isFile ? ['/select,', targetPath] : [DOWNLOADS_DIR];
-          const child = spawn('explorer.exe', args, { detached: true, stdio: 'ignore', windowsHide: false });
-          child.unref();
+          if (isFile) {
+            // Official Win32 syntax: explorer.exe /select,"C:\path with spaces\file.mp4" (no space after comma!)
+            const safeWinPath = resolvedExisting.replace(/"/g, '');
+            const child = spawn('explorer.exe', [`/select,"${safeWinPath}"`], {
+              detached: true,
+              stdio: 'ignore',
+              windowsHide: false,
+              windowsVerbatimArguments: true,
+            });
+            child.unref();
+          } else {
+            const dirToOpen = targetExists && fs.statSync(resolvedExisting).isDirectory()
+              ? resolvedExisting
+              : (fs.existsSync(path.dirname(resolvedExisting)) ? path.dirname(resolvedExisting) : DOWNLOADS_DIR);
+            const child = spawn('explorer.exe', [dirToOpen], {
+              detached: true,
+              stdio: 'ignore',
+              windowsHide: false,
+            });
+            child.unref();
+          }
         } else if (process.platform === 'darwin') {
-          const args = isFile ? ['-R', targetPath] : [DOWNLOADS_DIR];
+          const args = isFile ? ['-R', resolvedExisting] : [DOWNLOADS_DIR];
           const child = spawn('open', args, { detached: true, stdio: 'ignore' });
           child.unref();
         } else {
-          const dirToOpen = isFile ? path.dirname(targetPath) : DOWNLOADS_DIR;
+          const dirToOpen = isFile ? path.dirname(resolvedExisting) : DOWNLOADS_DIR;
           const child = spawn('xdg-open', [dirToOpen], { detached: true, stdio: 'ignore' });
           child.unref();
         }
         sendJson(res, req, 200, {
           ok: true,
-          openedPath: isFile ? targetPath : DOWNLOADS_DIR,
+          openedPath: isFile ? resolvedExisting : DOWNLOADS_DIR,
           downloadsDir: DOWNLOADS_DIR,
         });
       } catch (err) {
@@ -2660,6 +2805,10 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+// Enable generous HTTP/1.1 Keep-Alive timeouts so persistent Firefox fetch sockets avoid TCP handshake overhead
+server.keepAliveTimeout = 60000;
+server.headersTimeout = 65000;
+
 server.on('error', (err) => {
   if (err && err.code === 'EADDRINUSE') {
     console.log(`[Bridge] Cong ${PORT} dang duoc su dung (Bridge da chay san). Thoat.`);
@@ -2716,5 +2865,6 @@ module.exports = {
   extractVideoIdForResolver,
   classifyStructuredError,
   validatePathInsideDownloadsDir,
+  resolveSafeDownloadsDir,
   getLastStderrLines,
 };

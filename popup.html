@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>SmartHover Media Downloader v1.0</title>
+  <title>SmartHover Media Downloader v1.1</title>
   <link rel="stylesheet" href="popup.css">
 </head>
 <body>
@@ -41,14 +41,17 @@
       </div>
     </header>
 
-    <!-- Primary View Switcher (Media vs Downloads Manager v3.0.0) -->
+    <!-- Primary View Switcher (Media / Downloads / Settings) -->
     <div class="view-switcher" role="tablist" aria-label="Chế độ xem">
       <button type="button" class="view-btn active" id="viewMediaBtn" data-view="media" role="tab" aria-selected="true">
-        <span>Media trên trang</span>
+        <span>Media</span>
       </button>
       <button type="button" class="view-btn" id="viewDownloadsBtn" data-view="downloads" role="tab" aria-selected="false">
-        <span>Tiến trình &amp; Lịch sử</span>
+        <span>Tiến trình</span>
         <span class="count-pill active-jobs-pill hidden" id="countActiveJobs">0</span>
+      </button>
+      <button type="button" class="view-btn" id="viewSettingsBtn" data-view="settings" role="tab" aria-selected="false">
+        <span>⚙ Cài đặt</span>
       </button>
     </div>
 
@@ -93,10 +96,13 @@
             Update yt-dlp
           </button>
           <button type="button" class="mini-chip-btn" id="toggleLogsBtn" title="Xem 40 dòng cuối của companion/bridge.log">
-            Xem Log Bridge
+            Log
           </button>
           <button type="button" class="mini-chip-btn" id="copyLogsBtn" title="Copy nhanh log Bridge vào clipboard">
-            Copy Log
+            Copy
+          </button>
+          <button type="button" class="mini-chip-btn danger" id="clearHistoryBtn" title="Xóa toàn bộ lịch sử tải đã xong / lỗi">
+            Xóa lịch sử
           </button>
         </div>
       </div>
@@ -114,6 +120,259 @@
           <div class="empty-icon">📥</div>
           <p class="empty-title">Chưa có tiến trình tải nào</p>
           <p class="empty-desc">Các video đang tải và 15 lịch sử tải gần nhất sẽ hiển thị trực tiếp tại đây.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- Settings View (v1.1.0) -->
+    <section class="settings-view hidden" id="settingsView">
+      <!-- 1. Speed & Download Engine -->
+      <div class="settings-card">
+        <div class="settings-card-header">
+          <span class="settings-card-title">⚡ Tăng tốc độ tải</span>
+          <span class="settings-badge" id="speedProfileHint">Cân bằng</span>
+        </div>
+
+        <div class="preset-group" id="speedPresetGroup" role="radiogroup" aria-label="Chế độ tốc độ">
+          <button type="button" class="preset-btn" data-profile="safe">An toàn</button>
+          <button type="button" class="preset-btn active" data-profile="balanced">Cân bằng</button>
+          <button type="button" class="preset-btn" data-profile="turbo">Turbo ⚡</button>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-text">
+            <span class="setting-label">Luồng tải HLS song song</span>
+            <span class="setting-desc">Số mảnh .ts/.m4s tải đồng thời (T1 SW, T2 &amp; M3U8)</span>
+          </div>
+          <select class="setting-select" id="setHlsConcurrency">
+            <option value="4">4 luồng</option>
+            <option value="8">8 luồng</option>
+            <option value="12">12 luồng</option>
+            <option value="16">16 luồng (Khuyên dùng)</option>
+            <option value="20">20 luồng</option>
+            <option value="24">24 luồng (Turbo)</option>
+          </select>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-text">
+            <span class="setting-label">Luồng mảnh yt-dlp</span>
+            <span class="setting-desc">Tham số --concurrent-fragments cho YouTube/HLS</span>
+          </div>
+          <select class="setting-select" id="setYtDlpFragments">
+            <option value="4">4 mảnh</option>
+            <option value="6">6 mảnh</option>
+            <option value="8">8 mảnh</option>
+            <option value="12">12 mảnh</option>
+            <option value="16">16 mảnh (Nhanh)</option>
+          </select>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-text">
+            <span class="setting-label">Tải đa luồng MP4 kiểu IDM</span>
+            <span class="setting-desc">Chia nhỏ file video &ge;4MB thành nhiều luồng Range</span>
+          </div>
+          <div class="setting-inline">
+            <select class="setting-select compact" id="setMultiPartConns" title="Số kết nối song song">
+              <option value="2">2x</option>
+              <option value="4">4x</option>
+              <option value="6">6x</option>
+              <option value="8">8x</option>
+            </select>
+            <label class="switch-mini">
+              <input type="checkbox" id="setMultiPartEnabled" checked>
+              <span class="switch-track"><span class="switch-thumb"></span></span>
+            </label>
+          </div>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-text">
+            <span class="setting-label">Giới hạn tốc độ yt-dlp</span>
+            <span class="setting-desc">Tránh nghẽn mạng khi đang chơi game / họp</span>
+          </div>
+          <select class="setting-select" id="setRateLimit">
+            <option value="">Không giới hạn</option>
+            <option value="2M">2 MB/s</option>
+            <option value="5M">5 MB/s</option>
+            <option value="10M">10 MB/s</option>
+            <option value="20M">20 MB/s</option>
+          </select>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-text">
+            <span class="setting-label">Dùng aria2c (nếu đã cài)</span>
+            <span class="setting-desc" id="aria2cStatusDesc">Kiểm tra hỗ trợ aria2c trên Bridge...</span>
+          </div>
+          <label class="switch-mini">
+            <input type="checkbox" id="setUseAria2c">
+            <span class="switch-track"><span class="switch-thumb"></span></span>
+          </label>
+        </div>
+      </div>
+
+      <!-- 2. Quality & Output -->
+      <div class="settings-card">
+        <div class="settings-card-header">
+          <span class="settings-card-title">🎬 Chất lượng &amp; Lưu tệp</span>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-text">
+            <span class="setting-label">Chất lượng mặc định</span>
+            <span class="setting-desc">Áp dụng cho bấm tải 1-click &amp; phím tắt</span>
+          </div>
+          <select class="setting-select" id="setDefaultQuality">
+            <option value="best">Tốt nhất (Best)</option>
+            <option value="1080">1080p (Full HD)</option>
+            <option value="720">720p (HD)</option>
+            <option value="480">480p (SD)</option>
+            <option value="audio">Chỉ âm thanh (MP3)</option>
+          </select>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-text">
+            <span class="setting-label">Mẫu đặt tên tệp</span>
+            <span class="setting-desc">Dùng cho ảnh, âm thanh và tải trực tiếp</span>
+          </div>
+          <select class="setting-select" id="setFilenameTemplate">
+            <option value="domain_title_time">Miền + Tiêu đề + Giờ</option>
+            <option value="title_time">Tiêu đề + Giờ</option>
+            <option value="title_only">Chỉ tiêu đề gốc</option>
+          </select>
+        </div>
+
+        <div class="setting-row stack">
+          <div class="setting-text">
+            <span class="setting-label">Thư mục con trong Downloads</span>
+            <span class="setting-desc">Để trống = lưu thẳng vào Downloads (VD: SmartHover)</span>
+          </div>
+          <input type="text" class="setting-input" id="setCustomSubfolder" placeholder="VD: SmartHover (tùy chọn)" maxlength="60">
+        </div>
+      </div>
+
+      <!-- 3. Hover UI & Shortcuts -->
+      <div class="settings-card">
+        <div class="settings-card-header">
+          <span class="settings-card-title">✨ Giao diện Hover &amp; Phím tắt</span>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-text">
+            <span class="setting-label">Vị trí Mini Pill</span>
+            <span class="setting-desc">Góc neo nút tải trên video/ảnh</span>
+          </div>
+          <select class="setting-select" id="setPillPosition">
+            <option value="top-right">Trên phải</option>
+            <option value="top-left">Trên trái</option>
+            <option value="bottom-right">Dưới phải</option>
+            <option value="bottom-left">Dưới trái</option>
+          </select>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-text">
+            <span class="setting-label">Độ mờ Mini Pill</span>
+            <span class="setting-desc">Tự sáng 100% khi di chuột vào nút</span>
+          </div>
+          <select class="setting-select" id="setPillOpacity">
+            <option value="0.4">40% (Rất gọn)</option>
+            <option value="0.65">65% (Mặc định)</option>
+            <option value="0.85">85% (Rõ nét)</option>
+            <option value="1">100% (Luôn rõ)</option>
+          </select>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-text">
+            <span class="setting-label">Kích thước media tối thiểu</span>
+            <span class="setting-desc">Bỏ qua icon/ảnh nhỏ hơn ngưỡng này</span>
+          </div>
+          <select class="setting-select" id="setMinDimension">
+            <option value="32">32 × 32 px</option>
+            <option value="48">48 × 48 px</option>
+            <option value="100">100 × 100 px</option>
+            <option value="200">200 × 200 px</option>
+          </select>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-text">
+            <span class="setting-label">Khung viền highlight video</span>
+            <span class="setting-desc">Ôm sát video đang chọn khi di chuột vào nút</span>
+          </div>
+          <label class="switch-mini">
+            <input type="checkbox" id="setShowHighlightBox" checked>
+            <span class="switch-track"><span class="switch-thumb"></span></span>
+          </label>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-text">
+            <span class="setting-label">Thông báo Toast nổi</span>
+            <span class="setting-desc">Hiện tiến trình &amp; nút Mở thư mục ngay trên trang</span>
+          </div>
+          <label class="switch-mini">
+            <input type="checkbox" id="setShowToasts" checked>
+            <span class="switch-track"><span class="switch-thumb"></span></span>
+          </label>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-text">
+            <span class="setting-label">Phím tắt tải nhanh</span>
+            <span class="setting-desc">Alt+Shift+D tránh trùng thanh địa chỉ Firefox</span>
+          </div>
+          <div class="setting-inline">
+            <select class="setting-select compact" id="setHotkeyCombo">
+              <option value="Alt+D">Alt+D</option>
+              <option value="Alt+Shift+D">Alt+Shift+D</option>
+            </select>
+            <label class="switch-mini">
+              <input type="checkbox" id="setHotkeyEnabled" checked>
+              <span class="switch-track"><span class="switch-thumb"></span></span>
+            </label>
+          </div>
+        </div>
+      </div>
+
+      <!-- 4. Site Exclusions & Bridge Maintenance -->
+      <div class="settings-card">
+        <div class="settings-card-header">
+          <span class="settings-card-title">🚫 Loại trừ trang &amp; Local Bridge</span>
+        </div>
+
+        <div class="setting-row stack">
+          <div class="setting-inline-between">
+            <span class="setting-label">Tắt Hover theo tên miền</span>
+            <button type="button" class="mini-chip-btn" id="toggleCurrentSiteBtn">Tắt trên trang này</button>
+          </div>
+          <div class="domain-add-row">
+            <input type="text" class="setting-input" id="addDomainInput" placeholder="VD: figma.com, docs.google.com">
+            <button type="button" class="mini-chip-btn" id="addDomainBtn">Thêm</button>
+          </div>
+          <div class="domain-chips" id="disabledDomainsList"></div>
+        </div>
+
+        <div class="setting-row stack">
+          <div class="setting-text">
+            <span class="setting-label">Địa chỉ Local Companion Bridge</span>
+            <span class="setting-desc">Chỉ chấp nhận localhost / 127.0.0.1</span>
+          </div>
+          <div class="domain-add-row">
+            <input type="url" class="setting-input" id="setBridgeUrl" placeholder="http://127.0.0.1:17890">
+            <button type="button" class="mini-chip-btn" id="testBridgeBtn">Kiểm tra</button>
+          </div>
+        </div>
+
+        <div class="settings-footer-actions">
+          <button type="button" class="mini-chip-btn" id="exportSettingsBtn">Xuất JSON</button>
+          <button type="button" class="mini-chip-btn" id="importSettingsBtn">Nhập JSON</button>
+          <input type="file" id="importSettingsFile" accept="application/json,.json" class="hidden">
+          <button type="button" class="mini-chip-btn danger" id="resetSettingsBtn">Khôi phục mặc định</button>
         </div>
       </div>
     </section>

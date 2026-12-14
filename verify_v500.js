@@ -25,6 +25,9 @@ function createBackgroundHarness({ fetchImpl, tabSendHandler } = {}) {
   const runtimeListeners = [];
   const connectListeners = [];
   const tabRemovedListeners = [];
+  const tabUpdatedListeners = [];
+  const storageChangedListeners = [];
+  const storageData = {};
   const sentTabMessages = [];
   const sentRuntimeMessages = [];
 
@@ -44,11 +47,30 @@ function createBackgroundHarness({ fetchImpl, tabSendHandler } = {}) {
       setBadgeBackgroundColor: async () => {},
     },
     storage: {
-      local: { get: async () => ({}), set: async () => {} },
+      local: {
+        get: async (keys) => {
+          if (!keys) return { ...storageData };
+          const out = {};
+          const list = Array.isArray(keys) ? keys : [keys];
+          for (const k of list) {
+            if (Object.prototype.hasOwnProperty.call(storageData, k)) out[k] = storageData[k];
+          }
+          return out;
+        },
+        set: async (obj) => {
+          const changes = {};
+          for (const [k, v] of Object.entries(obj || {})) {
+            changes[k] = { oldValue: storageData[k], newValue: v };
+            storageData[k] = v;
+          }
+          for (const fn of storageChangedListeners) fn(changes, 'local');
+        },
+      },
+      onChanged: { addListener(fn) { storageChangedListeners.push(fn); } },
       session: { get: async () => ({}), set: async () => {}, remove: async () => {} },
     },
     tabs: {
-      onUpdated: { addListener() {} },
+      onUpdated: { addListener(fn) { tabUpdatedListeners.push(fn); } },
       onRemoved: { addListener(fn) { tabRemovedListeners.push(fn); } },
       get: async (tabId) => ({ id: tabId, url: 'https://example.com/', title: `Tab ${tabId}`, incognito: false }),
       sendMessage: async (tabId, msg, opts) => {
@@ -68,6 +90,9 @@ function createBackgroundHarness({ fetchImpl, tabSendHandler } = {}) {
     downloads: {
       onChanged: { addListener() {} },
       download: async () => 1,
+      show: async () => {},
+      search: async () => [],
+      showDefaultFolder: () => {},
     },
     cookies: { getAll: async () => [] },
   };
@@ -135,7 +160,11 @@ function createBackgroundHarness({ fetchImpl, tabSendHandler } = {}) {
     for (const fn of tabRemovedListeners) fn(tabId);
   };
 
-  return { sandbox, dispatchMessage, openStreamPort, emitTabRemoved, sentTabMessages, sentRuntimeMessages };
+  const emitTabUpdated = (tabId, changeInfo) => {
+    for (const fn of tabUpdatedListeners) fn(tabId, changeInfo);
+  };
+
+  return { sandbox, dispatchMessage, openStreamPort, emitTabRemoved, emitTabUpdated, sentTabMessages, sentRuntimeMessages };
 }
 
 function createPageHookHarness({ xhrSendImpl, pageUrl = 'https://idquiz.vn/groups/test/courses' } = {}) {
@@ -671,7 +700,7 @@ async function runTests() {
       const healthRes = await httpRequest(port, 'GET', '/health');
       assert.strictEqual(healthRes.status, 200);
       assert.strictEqual(healthRes.json.ok, true);
-      assert.strictEqual(healthRes.json.version, '1.0.0', 'Bridge /health must report version 1.0.0');
+      assert.strictEqual(healthRes.json.version, '1.1.0', 'Bridge /health must report version 1.1.0');
       assert.strictEqual(healthRes.json.hasIdempotentSegments, true);
       assert.strictEqual(healthRes.json.hasJobsApi, true);
       assert.strictEqual(healthRes.json.hasLogsApi, true);
@@ -1425,7 +1454,7 @@ async function runTests() {
         const r = await httpRequest(port, 'GET', '/health');
         assert.strictEqual(r.status, 200);
         assert.strictEqual(r.json.ok, true);
-        assert.strictEqual(r.json.version, '1.0.0');
+        assert.strictEqual(r.json.version, '1.1.0');
       }
       const avgMs = (Date.now() - t0) / 5;
       assert(avgMs < 15, `Cached /health must be instant (<15ms avg), got ${avgMs.toFixed(1)}ms`);
@@ -1804,7 +1833,447 @@ async function runTests() {
     console.log('PASS Test 14: tabId:frameId isolation, Range: bytes=0- priority, Single Hover Lock & Request Deduplication');
   }
 
-  console.log('\nALL v5.0.0 VERIFICATION TESTS PASSED (14/14)!');
+  // =========================================================================
+  // TEST 15: v1.1.0 UPDATE_YTDLP regression, Settings API, SSRF guard & yt-dlp Speed Tuning
+  // =========================================================================
+  {
+    const h = createBackgroundHarness({
+      fetchImpl: async (u) => {
+        if (String(u).endsWith('/update-ytdlp')) {
+          return { ok: true, status: 200, json: async () => ({ ok: true, version: '2026.12.01' }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true, version: '1.1.0', hasYtDlp: true, hasFfmpeg: true }) };
+      },
+    });
+
+    // 15a. Regression: UPDATE_YTDLP must succeed without ReferenceError on bridgeHealthCache!
+    const updRes = await h.dispatchMessage({ type: 'UPDATE_YTDLP' }, null);
+    assert.strictEqual(updRes.ok, true, `UPDATE_YTDLP must succeed cleanly, got: ${JSON.stringify(updRes)}`);
+    assert.strictEqual(updRes.version, '2026.12.01');
+
+    // 15b. SAVE_SETTINGS & GET_SETTINGS + Turbo profile + SSRF guard on bridgeUrl + customSubfolder sanitization
+    const saveRes = await h.dispatchMessage({
+      type: 'SAVE_SETTINGS',
+      settings: {
+        speedProfile: 'turbo',
+        hlsConcurrency: 16,
+        ytDlpFragments: 16,
+        multiPartConnections: 8,
+        rateLimit: '10M',
+        customSubfolder: '..\\..\\SmartHover/Videos',
+        bridgeUrl: 'https://evil.example.com:9999', // MUST be rejected & reset to 127.0.0.1:17890!
+        defaultQuality: '1080',
+        disabledDomains: ['Figma.com', 'https://docs.google.com/doc/1'],
+      },
+    });
+    assert.strictEqual(saveRes.ok, true);
+    assert.strictEqual(saveRes.settings.speedProfile, 'turbo');
+    assert.strictEqual(saveRes.settings.bridgeUrl, 'http://127.0.0.1:17890', 'Non-localhost bridgeUrl must be rejected');
+    assert.strictEqual(saveRes.settings.customSubfolder, 'SmartHover/Videos', 'Subfolder traversal must be stripped');
+    assert.deepStrictEqual(Array.from(saveRes.settings.disabledDomains), ['figma.com', 'docs.google.com']);
+
+    const tuning = h.sandbox.getSpeedTuning();
+    assert.strictEqual(tuning.t2Start, 8, 'Turbo profile must start T2 at 8 workers');
+    assert.strictEqual(tuning.t2Max, 16, 'Turbo profile must cap T2 at 16 workers');
+    assert.strictEqual(tuning.ytDlpFragments, 16);
+    assert.strictEqual(tuning.httpChunkSize, '10M');
+
+    // 15c. Bridge buildYtDlpArgs speed flags + aria2c + resolveSafeDownloadsDir sandbox
+    const subDir = bridgeModule.resolveSafeDownloadsDir('../../SmartHover/Courses');
+    assert(
+      bridgeModule.validatePathInsideDownloadsDir(subDir).ok && subDir.endsWith(path.join('SmartHover', 'Courses')),
+      `resolveSafeDownloadsDir must stay inside Downloads: ${subDir}`
+    );
+    const { args: fastArgs } = bridgeModule.buildYtDlpArgs({
+      url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+      quality: '1080',
+      headers: {},
+      health: { hasFfmpeg: true, ffmpegPath: 'ffmpeg', hasAria2c: true },
+      concurrentFragments: 16,
+      httpChunkSize: '10M',
+      rateLimit: '5M',
+      useAria2c: true,
+      downloadsDir: subDir,
+    });
+    const fastStr = fastArgs.join(' ');
+    assert(fastStr.includes('--concurrent-fragments 16'), 'Must pass tuned --concurrent-fragments 16');
+    assert(fastStr.includes('--http-chunk-size 10M'), 'Must pass --http-chunk-size 10M');
+    assert(fastStr.includes('--limit-rate 5M'), 'Must pass --limit-rate 5M');
+    assert(fastStr.includes('--downloader aria2c'), 'Must pass --downloader aria2c when enabled & installed');
+
+    console.log('PASS Test 15: UPDATE_YTDLP regression, Settings API, SSRF guard & yt-dlp speed tuning');
+  }
+
+  // =========================================================================
+  // TEST 16: T2 emitProgress('done') 6-arg fix, T1 SW filePath & Ghost switching job migration
+  // =========================================================================
+  {
+    const h = createBackgroundHarness({
+      fetchImpl: async (u) => {
+        const s = String(u);
+        if (s.endsWith('/remux/init')) return { ok: true, status: 200, json: async () => ({ ok: true, jobId: 'bridge_t2_real' }) };
+        if (s.includes('/remux/segment/')) return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        if (s.includes('/remux/finish/')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              filename: 'Lesson_01.mp4',
+              filePath: 'C:\\Users\\Test\\Downloads\\Lesson_01.mp4',
+              downloadsDir: 'C:\\Users\\Test\\Downloads',
+              fileSize: 1234567,
+            }),
+          };
+        }
+        if (s.endsWith('.m3u8')) {
+          return { ok: true, status: 200, headers: { get: () => 'application/vnd.apple.mpegurl' }, text: async () => '#EXTM3U\n#EXTINF:4,\nseg0.ts\n#EXT-X-ENDLIST\n' };
+        }
+        const tsBytes = buildTsPacket(0x42);
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => 'video/mp2t' },
+          arrayBuffer: async () => tsBytes.buffer.slice(tsBytes.byteOffset, tsBytes.byteOffset + tsBytes.byteLength),
+        };
+      },
+    });
+
+    const t2Out = await h.sandbox.downloadViaBrowserToBridge(
+      { url: 'https://cdn.example.com/course/index.m3u8', isHls: true, ext: 'm3u8', format: 'HLS' },
+      { tabId: 80, frameId: 0, title: 'Lesson 01', previousJobId: 'fx_local_ghost_1' }
+    );
+    assert.strictEqual(t2Out.ok, true);
+    const doneMsg = h.sentTabMessages.find((e) => e.msg && e.msg.type === 'BRIDGE_DOWNLOAD_PROGRESS' && e.msg.state === 'done');
+    assert(doneMsg, 'Must emit done BRIDGE_DOWNLOAD_PROGRESS');
+    assert.strictEqual(doneMsg.msg.suggestLiveCapture, false, 'Done event must NOT set suggestLiveCapture to truthy object!');
+    assert.strictEqual(doneMsg.msg.filePath, 'C:\\Users\\Test\\Downloads\\Lesson_01.mp4', 'Done event must include exact filePath');
+    assert.strictEqual(doneMsg.msg.downloadsDir, 'C:\\Users\\Test\\Downloads', 'Done event must include downloadsDir');
+    assert.strictEqual(doneMsg.msg.fileSize, 1234567, 'Done event must include fileSize');
+
+    // Verify NO ghost `fx_local_ghost_1` switching job remains in managedJobs!
+    const jobsRes = await h.dispatchMessage({ type: 'GET_MANAGED_JOBS' }, null);
+    assert.strictEqual(jobsRes.active.length, 0, `No ghost switching job may remain active, got: ${JSON.stringify(jobsRes.active)}`);
+    assert(jobsRes.recent.some((j) => j.jobId === 'bridge_t2_real' && j.state === 'done' && j.filePath === 'C:\\Users\\Test\\Downloads\\Lesson_01.mp4'));
+
+    // Also verify T1 SW handleInPageHlsDone forwards filePath/downloadsDir/fileSize end-to-end
+    const t1Start = await h.sandbox.downloadViaInPageHls(
+      { url: 'https://idquiz.vn/index.m3u8', isHls: true, isInPageServiceWorkerHls: true },
+      { tabId: 81, frameId: 0, title: 'SW Lesson', bridgeOnline: true, hasFfmpeg: true }
+    );
+    assert.strictEqual(t1Start.ok, true);
+    const startEvt81 = h.sentTabMessages.find((e) => e.tabId === 81 && e.msg && e.msg.type === 'START_INPAGE_HLS_FETCH');
+    assert(startEvt81 && startEvt81.msg.hlsJobId, 'Must send START_INPAGE_HLS_FETCH with hlsJobId');
+    const t1Done = await h.dispatchMessage({ type: 'INPAGE_HLS_DONE', hlsJobId: startEvt81.msg.hlsJobId, ok: true }, null);
+    assert.strictEqual(t1Done.ok, true);
+    assert.strictEqual(t1Done.filePath, 'C:\\Users\\Test\\Downloads\\Lesson_01.mp4', 'T1 SW done must return filePath');
+    const t1DoneEvt = h.sentTabMessages.find((e) => e.tabId === 81 && e.msg && e.msg.state === 'done');
+    assert(t1DoneEvt && t1DoneEvt.msg.filePath === 'C:\\Users\\Test\\Downloads\\Lesson_01.mp4', 'T1 SW done broadcast must carry filePath');
+
+    console.log('PASS Test 16: T2 emitProgress 6-arg fix, T1 SW filePath forwarding & zero ghost switching jobs');
+  }
+
+  // =========================================================================
+  // TEST 17: IDM-Style Multi-Part Parallel Range Download (>=4MB) & Parallel FB Dual-Track
+  // =========================================================================
+  {
+    const TOTAL_MP4_SIZE = 5 * 1024 * 1024; // 5MB (> 4MB threshold -> 3 Range slices!)
+    const uploadedOffsets = [];
+    let range206Requests = 0;
+
+    const h = createBackgroundHarness({
+      fetchImpl: async (u) => {
+        const s = String(u);
+        if (s.endsWith('/remux/init')) return { ok: true, status: 200, json: async () => ({ ok: true, jobId: 'mp_range_job_1' }) };
+        if (s.includes('/remux/segment/')) {
+          const qs = new URL(s).searchParams;
+          uploadedOffsets.push(Number(qs.get('offset')));
+          return { ok: true, status: 200, json: async () => ({ ok: true, coveredBytes: TOTAL_MP4_SIZE }) };
+        }
+        if (s.includes('/remux/finish/')) {
+          return { ok: true, status: 200, json: async () => ({ ok: true, filename: 'fast_movie.mp4', filePath: 'C:\\Users\\Test\\Downloads\\fast_movie.mp4', fileSize: TOTAL_MP4_SIZE }) };
+        }
+        // Check if Range override was registered via extensionFetchHeaderOverrides
+        const normKey = h.sandbox.normalizeUrlKey(s);
+        const ov = h.sandbox.resolveExtensionFetchOverride(normKey, Date.now(), 95);
+        if (ov && ov.range && /^bytes=(\d+)-(\d+)$/.test(ov.range)) {
+          range206Requests++;
+          const [, startStr, endStr] = ov.range.match(/^bytes=(\d+)-(\d+)$/);
+          const len = Math.min(1024, Number(endStr) - Number(startStr) + 1); // tiny mock bytes for fast test
+          const mockBuf = new Uint8Array(len);
+          if (Number(startStr) === 0) {
+            mockBuf.set([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70]);
+          }
+          return {
+            ok: true,
+            status: 206,
+            headers: { get: (k) => (k.toLowerCase() === 'content-range' ? `bytes ${startStr}-${endStr}/${TOTAL_MP4_SIZE}` : 'video/mp4') },
+            arrayBuffer: async () => mockBuf.buffer,
+          };
+        }
+        // Initial probe response announcing Accept-Ranges: bytes & Content-Length: 5MB
+        return {
+          ok: true,
+          status: 200,
+          headers: {
+            get: (k) => {
+              const lk = k.toLowerCase();
+              if (lk === 'content-type') return 'video/mp4';
+              if (lk === 'content-length') return String(TOTAL_MP4_SIZE);
+              if (lk === 'accept-ranges') return 'bytes';
+              return '';
+            },
+          },
+          body: { cancel: async () => {} },
+        };
+      },
+    });
+
+    const mpRes = await h.sandbox.downloadViaBrowserToBridge(
+      { url: 'https://cdn.fast.test/movie.mp4', isHls: false, ext: 'mp4', format: 'MP4', mimeType: 'video/mp4' },
+      { tabId: 95, frameId: 0, title: 'Fast Movie', requireBinaryMedia: true }
+    );
+    assert.strictEqual(mpRes.ok, true, `Multi-part Range download must succeed, got: ${JSON.stringify(mpRes)}`);
+    assert.strictEqual(range206Requests, 3, `5MB file with 2MB chunks must issue 3 parallel HTTP 206 Range requests, got ${range206Requests}`);
+    assert.deepStrictEqual(uploadedOffsets.sort((a, b) => a - b), [0, 2 * 1024 * 1024, 4 * 1024 * 1024], 'Must upload exact random-access offsets to Bridge');
+
+    console.log('PASS Test 17: IDM-Style Multi-Part Parallel Range Download (5MB -> 3x HTTP 206 -> ?offset=)');
+  }
+
+  // =========================================================================
+  // TEST 18: tabs.onUpdated clears frameMediaMap, M3U8 key validation & POST /jobs/clear
+  // =========================================================================
+  {
+    const h = createBackgroundHarness();
+    h.sandbox.storeFrameScopedMedia(120, 0, 'https://old-site.test/stream.m3u8', {
+      url: 'https://old-site.test/stream.m3u8',
+      mediaType: 'VID',
+      isHls: true,
+      confirmedManifest: true,
+      capturedAt: Date.now(),
+    });
+    assert.strictEqual(h.sandbox.getFrameScopedMediaList(120, 0).length, 1);
+    h.emitTabUpdated(120, { status: 'loading', url: 'https://new-site.test/' });
+    assert.strictEqual(h.sandbox.getFrameScopedMediaList(120, 0).length, 0, 'tabs.onUpdated must clear stale frameMediaMap on navigation');
+
+    // Malformed AES-128 key must be rejected immediately with clear error
+    const badKeyRes = await h.dispatchMessage({
+      type: 'M3U8_DOWNLOAD_RANGE',
+      url: 'https://cdn.test/index.m3u8',
+      customKeyHex: 'not-valid-hex',
+    });
+    assert.strictEqual(badKeyRes.ok, false);
+    assert(badKeyRes.error.includes('32 ký tự hex'), `Must reject malformed AES key clearly, got: ${badKeyRes.error}`);
+
+    // Bridge POST /jobs/clear endpoint test
+    const srv = bridgeModule.server;
+    await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    const port = srv.address().port;
+    try {
+      bridgeModule.jobs.set('hist_done_1', { id: 'hist_done_1', state: 'done', updatedAt: Date.now() });
+      const clr = await httpRequest(port, 'POST', '/jobs/clear', '{}');
+      assert.strictEqual(clr.status, 200);
+      assert.strictEqual(clr.json.ok, true);
+      assert.strictEqual(bridgeModule.jobs.has('hist_done_1'), false, 'POST /jobs/clear must prune completed jobs');
+    } finally {
+      await new Promise((resolve) => srv.close(resolve));
+    }
+
+    console.log('PASS Test 18: tabs.onUpdated frameMediaMap cleanup, M3U8 AES key guard & POST /jobs/clear');
+  }
+
+  // =========================================================================
+  // TEST 19: content.js Settings wiring (disabledDomains, minDimension, rescuing cancel guard)
+  // =========================================================================
+  {
+    const exposed = {};
+    const mockLocation = {
+      href: 'https://app.figma.com/file/abc',
+      origin: 'https://app.figma.com',
+      hostname: 'app.figma.com',
+      pathname: '/file/abc',
+    };
+    const mockDoc = {
+      title: 'Figma',
+      body: { nodeType: 1, tagName: 'BODY' },
+      documentElement: { appendChild() {} },
+      head: { appendChild() {} },
+      addEventListener() {},
+      createElement: () => ({ style: {}, setAttribute() {}, remove() {}, appendChild() {} }),
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    };
+    const mockWin = {
+      location: mockLocation,
+      document: mockDoc,
+      addEventListener() {},
+      performance: { getEntriesByType: () => [] },
+      navigator: { userAgent: 'Mozilla/5.0 Firefox/128.0' },
+      top: null,
+      self: null,
+    };
+    mockWin.top = mockWin;
+    mockWin.self = mockWin;
+
+    const instrumented = contentCode.replace(
+      /\n\}\)\(\);\s*$/,
+      `\n  __testExpose.applyUserSettings = applyUserSettings;\n` +
+        `  __testExpose.isCurrentDomainDisabled = isCurrentDomainDisabled;\n` +
+        `  __testExpose.isHoverActive = isHoverActive;\n` +
+        `  __testExpose.getMinSizePx = () => MIN_SIZE_PX;\n` +
+        `})();\n`
+    );
+    const sb = {
+      window: mockWin,
+      self: mockWin,
+      document: mockDoc,
+      location: mockLocation,
+      navigator: mockWin.navigator,
+      performance: mockWin.performance,
+      URL,
+      URLSearchParams,
+      Map,
+      Set,
+      Promise,
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+      console: { log() {}, info() {}, warn() {}, error() {} },
+      browser: {
+        runtime: { onMessage: { addListener() {} }, sendMessage: async () => ({ ok: true, items: [] }), getURL: (p) => `moz-extension://test/${p}` },
+        storage: { local: { get: async () => ({}) }, onChanged: { addListener() {} } },
+      },
+      __testExpose: exposed,
+    };
+    vm.createContext(sb);
+    vm.runInContext(instrumented, sb, { filename: 'content.js' });
+
+    assert.strictEqual(exposed.isHoverActive(), true);
+    exposed.applyUserSettings({ disabledDomains: ['figma.com'], minDimension: 120 });
+    assert.strictEqual(exposed.isCurrentDomainDisabled(), true, 'Subdomain app.figma.com must match disabled domain figma.com');
+    assert.strictEqual(exposed.isHoverActive(), false, 'Hover must deactivate when current domain is excluded');
+    assert.strictEqual(exposed.getMinSizePx(), 120, 'minDimension setting must update MIN_SIZE_PX live');
+    assert(contentCode.includes("activeBridgeJob.state === 'rescuing'"), 'Cancel X button handler must include rescuing state');
+
+    console.log('PASS Test 19: content.js Settings wiring (disabledDomains, minDimension & rescuing cancel guard)');
+  }
+
+  // =========================================================================
+  // TEST 20: T1 SW Speed Boost + Non-Blocking Pipelined Upload + Offline OPEN_BRIDGE_FOLDER Fallback
+  // =========================================================================
+  {
+    const uploadFinishOrder = [];
+    let finishCalledAfterUploads = false;
+    let uploadsCompleted = 0;
+
+    const hOnline = createBackgroundHarness({
+      fetchImpl: async (u) => {
+        const s = String(u);
+        if (s.endsWith('/remux/init')) return { ok: true, status: 200, json: async () => ({ ok: true, jobId: 'pipe_t1_job' }) };
+        if (s.includes('/remux/segment/')) {
+          // Simulate 20ms disk write delay on Bridge to prove pipelined ACK + drain before finish!
+          await new Promise((r) => setTimeout(r, 20));
+          uploadsCompleted++;
+          uploadFinishOrder.push(s);
+          return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        }
+        if (s.includes('/remux/finish/')) {
+          finishCalledAfterUploads = uploadsCompleted === 3;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              filename: 'fast_sw.mp4',
+              filePath: 'C:\\Users\\Test\\Downloads\\fast_sw.mp4',
+              downloadsDir: 'C:\\Users\\Test\\Downloads',
+              fileSize: 99999,
+            }),
+          };
+        }
+        return { ok: false, status: 500, json: async () => ({ ok: false }) };
+      },
+    });
+
+    // 20a. Verify T1 SW starts at >= 8 workers, max >= 16, slidingWindow >= 24 in default balanced mode
+    const t1Res = await hOnline.sandbox.downloadViaInPageHls(
+      { url: 'https://idquiz.vn/fast/index.m3u8', isHls: true, isInPageServiceWorkerHls: true },
+      { tabId: 200, frameId: 0, title: 'Fast SW Lesson', bridgeOnline: true, hasFfmpeg: true }
+    );
+    assert.strictEqual(t1Res.ok, true);
+    const startMsg = hOnline.sentTabMessages.find((e) => e.tabId === 200 && e.msg && e.msg.type === 'START_INPAGE_HLS_FETCH');
+    assert(startMsg, 'Must send START_INPAGE_HLS_FETCH');
+    assert(startMsg.msg.startConcurrency >= 8, `T1 SW balanced startConcurrency must be >= 8, got ${startMsg.msg.startConcurrency}`);
+    assert(startMsg.msg.maxConcurrency >= 16, `T1 SW balanced maxConcurrency must be >= 16, got ${startMsg.msg.maxConcurrency}`);
+    assert(startMsg.msg.slidingWindow >= 24, `T1 SW balanced slidingWindow must be >= 24, got ${startMsg.msg.slidingWindow}`);
+
+    // 20b. Send 3 segments concurrently — ACK returns immediately while Bridge uploads run in parallel,
+    //      and handleInPageHlsDone MUST drain all 3 uploads BEFORE calling /remux/finish!
+    const segPayload = buildTsPacket(0x55);
+    const segAcks = await Promise.all([
+      hOnline.dispatchMessage({ type: 'INPAGE_HLS_SEG', hlsJobId: startMsg.msg.hlsJobId, index: 0, totalSegments: 3, buffer: segPayload }, null),
+      hOnline.dispatchMessage({ type: 'INPAGE_HLS_SEG', hlsJobId: startMsg.msg.hlsJobId, index: 1, totalSegments: 3, buffer: segPayload }, null),
+      hOnline.dispatchMessage({ type: 'INPAGE_HLS_SEG', hlsJobId: startMsg.msg.hlsJobId, index: 2, totalSegments: 3, buffer: segPayload }, null),
+    ]);
+    assert(segAcks.every((a) => a && a.ok), 'All pipelined segment ACKs must succeed');
+    const donePipe = await hOnline.dispatchMessage({ type: 'INPAGE_HLS_DONE', hlsJobId: startMsg.msg.hlsJobId, ok: true }, null);
+    assert.strictEqual(donePipe.ok, true);
+    assert.strictEqual(finishCalledAfterUploads, true, 'handleInPageHlsDone MUST drain all 3 pipelined Bridge uploads BEFORE /remux/finish!');
+
+    // 20c. Offline OPEN_BRIDGE_FOLDER fallback (Bridge unreachable -> uses Firefox browser.downloads.show / search / showDefaultFolder!)
+    const shownIds = [];
+    let defaultFolderOpened = false;
+    const hOffline = createBackgroundHarness({
+      fetchImpl: async () => {
+        throw new Error('ECONNREFUSED');
+      },
+    });
+    hOffline.sandbox.browser.downloads.download = async () => 777;
+    hOffline.sandbox.browser.downloads.show = async (id) => {
+      shownIds.push(id);
+    };
+    hOffline.sandbox.browser.downloads.search = async () => [
+      { id: 888, filename: 'C:\\Users\\Test\\Downloads\\idquiz_lesson_720p.ts' },
+    ];
+    hOffline.sandbox.browser.downloads.showDefaultFolder = () => {
+      defaultFolderOpened = true;
+    };
+
+    // Offline T1 SW Blob download must return & broadcast downloadId = 777
+    const t1OffStart = await hOffline.sandbox.downloadViaInPageHls(
+      { url: 'https://idquiz.vn/off/index.m3u8', isHls: true, isInPageServiceWorkerHls: true },
+      { tabId: 201, frameId: 0, title: 'Offline SW', bridgeOnline: false, hasFfmpeg: false }
+    );
+    assert.strictEqual(t1OffStart.ok, true);
+    const offStartMsg = hOffline.sentTabMessages.find((e) => e.tabId === 201 && e.msg && e.msg.type === 'START_INPAGE_HLS_FETCH');
+    await hOffline.dispatchMessage({ type: 'INPAGE_HLS_SEG', hlsJobId: offStartMsg.msg.hlsJobId, index: 0, totalSegments: 1, buffer: segPayload }, null);
+    const offDone = await hOffline.dispatchMessage({ type: 'INPAGE_HLS_DONE', hlsJobId: offStartMsg.msg.hlsJobId, ok: true }, null);
+    assert.strictEqual(offDone.ok, true);
+    assert.strictEqual(offDone.downloadId, 777, 'Offline T1 SW done must capture Firefox downloadId');
+
+    // Direct downloadId -> opens immediately via browser.downloads.show(777)
+    const openById = await hOffline.dispatchMessage({ type: 'OPEN_BRIDGE_FOLDER', downloadId: 777, filename: 'x.ts' }, null);
+    assert.strictEqual(openById.ok, true);
+    assert.strictEqual(openById.via, 'firefox-show');
+    assert.deepStrictEqual(shownIds, [777]);
+
+    // Filename search fallback when Bridge offline and no downloadId
+    const openByName = await hOffline.dispatchMessage({ type: 'OPEN_BRIDGE_FOLDER', filename: 'idquiz_lesson_720p.ts' }, null);
+    assert.strictEqual(openByName.ok, true);
+    assert.strictEqual(openByName.via, 'firefox-search');
+    assert.deepStrictEqual(shownIds, [777, 888]);
+
+    // Default Downloads folder fallback when Bridge offline and filename not in browser history
+    const openDefault = await hOffline.dispatchMessage({ type: 'OPEN_BRIDGE_FOLDER', filePath: 'C:\\Users\\Test\\Downloads\\missing.mp4' }, null);
+    assert.strictEqual(openDefault.ok, true);
+    assert.strictEqual(openDefault.via, 'firefox-default-folder');
+    assert.strictEqual(defaultFolderOpened, true);
+
+    console.log('PASS Test 20: T1 SW speed boost (8->16+ workers), pipelined Bridge upload drain & offline OPEN_BRIDGE_FOLDER fallback');
+  }
+
+  console.log('\nALL v1.1.0 VERIFICATION TESTS PASSED (20/20)!');
   process.exit(0);
 }
 

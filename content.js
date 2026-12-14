@@ -21,7 +21,7 @@
   if (window.__SMARTHOVER_MEDIA_INITIALIZED__) return;
   window.__SMARTHOVER_MEDIA_INITIALIZED__ = true;
 
-  const MIN_SIZE_PX = 48;
+  let MIN_SIZE_PX = 48;
   const MIN_AUDIO_HEIGHT_PX = 24;
   const MOUSEMOVE_THROTTLE_MS = 50;
   const HIDE_DELAY_MS = 450;
@@ -33,6 +33,110 @@
   // -------------------------------------------------------------------------
 
   let hoverEnabled = true;
+  const CONTENT_SETTING_KEYS = [
+    'hoverEnabled',
+    'minDimension',
+    'defaultQuality',
+    'pillPosition',
+    'pillOpacity',
+    'showHighlightBox',
+    'showToasts',
+    'hotkeyEnabled',
+    'hotkeyCombo',
+    'disabledDomains',
+  ];
+  let userSettings = {
+    hoverEnabled: true,
+    minDimension: 48,
+    defaultQuality: 'best',
+    pillPosition: 'top-right',
+    pillOpacity: 0.65,
+    showHighlightBox: true,
+    showToasts: true,
+    hotkeyEnabled: true,
+    hotkeyCombo: 'Alt+D',
+    disabledDomains: [],
+  };
+
+  function isCurrentDomainDisabled() {
+    const list = Array.isArray(userSettings.disabledDomains) ? userSettings.disabledDomains : [];
+    if (list.length === 0) return false;
+    const host = (window.location && window.location.hostname ? window.location.hostname : '').toLowerCase();
+    if (!host) return false;
+    for (const raw of list) {
+      const dom = String(raw || '').trim().toLowerCase();
+      if (!dom) continue;
+      if (host === dom || host.endsWith(`.${dom}`)) return true;
+    }
+    return false;
+  }
+
+  function isHoverActive() {
+    return Boolean(hoverEnabled && !isCurrentDomainDisabled());
+  }
+
+  function applyUserSettings(patch) {
+    if (!patch || typeof patch !== 'object') return;
+    if (typeof patch.hoverEnabled === 'boolean') {
+      userSettings.hoverEnabled = patch.hoverEnabled;
+      hoverEnabled = patch.hoverEnabled;
+    }
+    if (patch.minDimension !== undefined) {
+      const n = parseInt(patch.minDimension, 10);
+      if (Number.isFinite(n)) {
+        userSettings.minDimension = Math.min(400, Math.max(16, n));
+        MIN_SIZE_PX = userSettings.minDimension;
+      }
+    }
+    if (typeof patch.defaultQuality === 'string' && ['best', '1080', '720', '480', 'audio'].includes(patch.defaultQuality)) {
+      userSettings.defaultQuality = patch.defaultQuality;
+    }
+    if (typeof patch.pillPosition === 'string' && ['top-right', 'top-left', 'bottom-right', 'bottom-left'].includes(patch.pillPosition)) {
+      userSettings.pillPosition = patch.pillPosition;
+    }
+    if (patch.pillOpacity !== undefined) {
+      const op = parseFloat(patch.pillOpacity);
+      if (Number.isFinite(op)) userSettings.pillOpacity = Math.min(1, Math.max(0.25, op));
+    }
+    if (typeof patch.showHighlightBox === 'boolean') userSettings.showHighlightBox = patch.showHighlightBox;
+    if (typeof patch.showToasts === 'boolean') userSettings.showToasts = patch.showToasts;
+    if (typeof patch.hotkeyEnabled === 'boolean') userSettings.hotkeyEnabled = patch.hotkeyEnabled;
+    if (patch.hotkeyCombo === 'Alt+D' || patch.hotkeyCombo === 'Alt+Shift+D') {
+      userSettings.hotkeyCombo = patch.hotkeyCombo;
+    }
+    if (Array.isArray(patch.disabledDomains)) {
+      userSettings.disabledDomains = patch.disabledDomains;
+    }
+    if (uiRefs && uiRefs.toolbar) {
+      uiRefs.toolbar.style.setProperty('--sh-pill-opacity', String(userSettings.pillOpacity));
+    }
+    if (!userSettings.showHighlightBox) {
+      hideTargetHighlightBox();
+    }
+    if (!isHoverActive()) {
+      hideHoverUIImmediately();
+    }
+  }
+
+  function pruneMapSize(map, maxEntries) {
+    if (!map || map.size <= maxEntries) return;
+    const excess = map.size - maxEntries;
+    let i = 0;
+    for (const k of map.keys()) {
+      map.delete(k);
+      if (++i >= excess) break;
+    }
+  }
+
+  function pruneSetSize(set, maxEntries) {
+    if (!set || set.size <= maxEntries) return;
+    const excess = set.size - maxEntries;
+    let i = 0;
+    for (const v of set.values()) {
+      set.delete(v);
+      if (++i >= excess) break;
+    }
+  }
   /** @type {Map<string, object>} */
   const networkMediaMap = new Map();
   /** @type {Map<string, { width: number, height: number }>} */
@@ -156,16 +260,24 @@
     }
   }
 
+  let videoObserverActive = false;
+  let lastVideoDomSyncTs = 0;
+
   function getAllLiveVideos() {
     for (const v of Array.from(trackedVideoElements)) {
       if (!v || !v.isConnected) trackedVideoElements.delete(v);
     }
-    try {
-      const domVids = document.querySelectorAll('video');
-      for (const v of domVids) {
-        if (v && v.isConnected) trackedVideoElements.add(v);
-      }
-    } catch (_) {}
+    const now = Date.now();
+    // Avoid full DOM querySelectorAll('video') on every mousemove when MutationObserver is actively tracking
+    if (!videoObserverActive || trackedVideoElements.size === 0 || now - lastVideoDomSyncTs > 2000) {
+      lastVideoDomSyncTs = now;
+      try {
+        const domVids = document.querySelectorAll('video');
+        for (const v of domVids) {
+          if (v && v.isConnected) trackedVideoElements.add(v);
+        }
+      } catch (_) {}
+    }
     return Array.from(trackedVideoElements);
   }
 
@@ -185,7 +297,10 @@
         }
       });
       const root = document.documentElement || document.body;
-      if (root) obs.observe(root, { childList: true, subtree: true });
+      if (root) {
+        obs.observe(root, { childList: true, subtree: true });
+        videoObserverActive = true;
+      }
     } catch (_) {}
   }
 
@@ -356,6 +471,7 @@
           continue;
         }
         perfReportedUrls.add(name);
+        pruneSetSize(perfReportedUrls, 250);
         const isDash = /\.mpd(?:$|[?#&])/i.test(name) || /dash/i.test(name);
         reportDetectedStream(name, { isHls: !isDash, isDash, confirmedManifest: /\.m3u8(?:$|[?#&])/i.test(name) || isDash });
       }
@@ -448,14 +564,17 @@
           for (const it of list) {
             if (it && it.id) socialTikTokMetaMap.set(String(it.id), it);
           }
+          pruneMapSize(socialTikTokMetaMap, 120);
         } else if (plat === 'facebook') {
           for (const it of list) {
             if (it && it.videoId) socialFbMetaMap.set(String(it.videoId), it);
           }
+          pruneMapSize(socialFbMetaMap, 120);
         } else if (plat === 'instagram' || plat === 'x') {
           for (const it of list) {
             if (it && it.mediaId) socialExtraMetaMap.set(`${plat}:${it.mediaId}`, it);
           }
+          pruneMapSize(socialExtraMetaMap, 120);
         }
         return;
       }
@@ -650,6 +769,7 @@
               continue;
             }
             perfReportedUrls.add(name);
+        pruneSetSize(perfReportedUrls, 250);
             const isDash = /\.mpd(?:$|[?#&])/i.test(name) || /dash/i.test(name);
             reportDetectedStream(name, { isHls: !isDash, isDash, confirmedManifest: /\.m3u8(?:$|[?#&])/i.test(name) || isDash });
           }
@@ -1508,12 +1628,10 @@
 
   async function initSettingsAndNetwork() {
     try {
-      const stored = await browser.storage.local.get(['hoverEnabled']);
-      if (typeof stored.hoverEnabled === 'boolean') {
-        hoverEnabled = stored.hoverEnabled;
-      }
+      const stored = await browser.storage.local.get(CONTENT_SETTING_KEYS);
+      applyUserSettings(stored);
     } catch (_) {
-      // Default to true
+      // Default settings
     }
 
     if (isYouTubeFrame()) {
@@ -1558,11 +1676,15 @@
   }
 
   browser.storage.onChanged.addListener((changes, area) => {
-    if (area === 'local' && changes.hoverEnabled) {
-      hoverEnabled = Boolean(changes.hoverEnabled.newValue);
-      if (!hoverEnabled) {
-        hideHoverUIImmediately();
+    if (area !== 'local' || !changes) return;
+    const patch = {};
+    for (const key of CONTENT_SETTING_KEYS) {
+      if (changes[key] && changes[key].newValue !== undefined) {
+        patch[key] = changes[key].newValue;
       }
+    }
+    if (Object.keys(patch).length > 0) {
+      applyUserSettings(patch);
     }
   });
 
@@ -2611,7 +2733,7 @@
     }
 
     .sh-toolbar.visible {
-      opacity: 0.88;
+      opacity: var(--sh-pill-opacity, 0.65);
       transform: translateY(0);
       visibility: visible;
     }
@@ -3217,6 +3339,8 @@
       e.stopPropagation();
       const fp = toastOpenFolderBtn.dataset.filePath || '';
       const fn = toastOpenFolderBtn.dataset.filename || '';
+      const rawDlId = toastOpenFolderBtn.dataset.downloadId || '';
+      const dlId = rawDlId !== '' && Number.isFinite(Number(rawDlId)) ? Number(rawDlId) : undefined;
       // Clear finished checkmark state cleanly so Mini Pill never stays stuck on green ✓
       if (activeBridgeJob && (activeBridgeJob.state === 'done' || activeBridgeJob.state === 'error')) {
         clearTimeout(dlFeedbackTimer);
@@ -3229,6 +3353,7 @@
           type: 'OPEN_BRIDGE_FOLDER',
           filePath: fp,
           filename: fn,
+          downloadId: dlId,
         });
         if (res && res.ok) {
           toastOpenFolderBtn.textContent = '✓ Đã mở';
@@ -3278,11 +3403,16 @@
       if (!activeMediaInfo) return;
       if (
         activeBridgeJob &&
-        (activeBridgeJob.state === 'downloading' || activeBridgeJob.state === 'switching')
+        (activeBridgeJob.state === 'downloading' ||
+          activeBridgeJob.state === 'switching' ||
+          activeBridgeJob.state === 'rescuing')
       ) {
         // Instant UI unlock: reset Mini Pill immediately and cancel in background!
         const jobToCancel = activeBridgeJob.jobId;
-        if (jobToCancel) cancelledBridgeJobIds.add(jobToCancel);
+        if (jobToCancel) {
+          cancelledBridgeJobIds.add(jobToCancel);
+          pruneSetSize(cancelledBridgeJobIds, 60);
+        }
         clearTimeout(dlFeedbackTimer);
         activeBridgeJob = null;
         resetButtonStates();
@@ -3348,11 +3478,13 @@
       ytdlpBtn,
       copyBtn,
     };
+    toolbar.style.setProperty('--sh-pill-opacity', String(userSettings.pillOpacity));
     resetButtonStates();
     return uiRefs;
   }
 
   function showTargetHighlightBox() {
+    if (!userSettings.showHighlightBox) return;
     if (!uiRefs || !uiRefs.highlightBox || !activeTargetEl || !activeTargetEl.isConnected) return;
     try {
       const r = activeTargetEl.getBoundingClientRect();
@@ -3542,6 +3674,7 @@
   }
 
   function showMiniToast(message, variant = 'error', durationMs = 5000, diagMeta = null) {
+    if (!userSettings.showToasts && variant !== 'error') return;
     const refs = ensureShadowUI();
     if (!refs || !refs.toast || !message) return;
 
@@ -3576,8 +3709,8 @@
           : ['(no cascade trace returned)'];
 
       const diagLines = [
-        '[SmartHover v1.0.0 Error Log]',
-        'Version: 1.0.0',
+        '[SmartHover v1.1.0 Error Log]',
+        'Version: 1.1.0',
         `Page URL: ${window.location.href}`,
         targetUrl ? `Selected Media URL: ${targetUrl}` : '',
         `frameId: ${resolvedFrameId}`,
@@ -3596,12 +3729,18 @@
       refs.toastCopyBtn.classList.add('hidden');
       refs.toastCopyBtn.dataset.diagLog = '';
       if (refs.toastOpenFolderBtn) {
-        const showOpenBtn = Boolean(variant === 'success' && diagMeta && (diagMeta.filePath || diagMeta.filename || diagMeta.downloadsDir));
+        const showOpenBtn = Boolean(
+          variant === 'success' &&
+            diagMeta &&
+            (diagMeta.filePath || diagMeta.filename || diagMeta.downloadsDir || typeof diagMeta.downloadId === 'number')
+        );
         refs.toastOpenFolderBtn.classList.toggle('hidden', !showOpenBtn);
         refs.toastOpenFolderBtn.disabled = false;
         refs.toastOpenFolderBtn.textContent = 'Mở thư mục';
         refs.toastOpenFolderBtn.dataset.filePath = showOpenBtn ? (diagMeta.filePath || '') : '';
         refs.toastOpenFolderBtn.dataset.filename = showOpenBtn ? (diagMeta.filename || '') : '';
+        refs.toastOpenFolderBtn.dataset.downloadId =
+          showOpenBtn && typeof diagMeta.downloadId === 'number' ? String(diagMeta.downloadId) : '';
       }
     }
 
@@ -3843,10 +3982,10 @@
     const tbW = tbRect.width || 110;
     const tbH = tbRect.height || 26;
     const inset = 6;
+    const pos = userSettings.pillPosition || 'top-right';
 
-    // Tightly anchored at top-right corner (top: 6px; right: 6px relative to media)
-    let tbLeft = rect.right - tbW - inset;
-    let tbTop = rect.top + inset;
+    let tbLeft = pos.endsWith('left') ? rect.left + inset : rect.right - tbW - inset;
+    let tbTop = pos.startsWith('bottom') ? rect.bottom - tbH - inset : rect.top + inset;
 
     if (tbLeft < inset) tbLeft = Math.max(inset, rect.left + inset);
     if (tbLeft + tbW > vw - inset) tbLeft = Math.max(inset, vw - tbW - inset);
@@ -4261,7 +4400,7 @@
     let failed = false;
     let bridgeActive = false;
     try {
-      const effectiveQuality = opts.quality || (isAudioBtn ? 'audio' : 'best');
+      const effectiveQuality = opts.quality || (isAudioBtn ? 'audio' : (userSettings.defaultQuality || 'best'));
       const res = await downloadMediaItem(info, { quality: effectiveQuality, overrideUrl: opts.overrideUrl || '' });
       if (res && res.ok && res.viaBridge && res.jobId) {
         // Live progress will be driven by BRIDGE_DOWNLOAD_PROGRESS messages every 500ms
@@ -4402,7 +4541,7 @@
   // -------------------------------------------------------------------------
 
   function evaluatePointer(clientX, clientY) {
-    if (!hoverEnabled || isPointerInToolbar) return;
+    if (!isHoverActive() || isPointerInToolbar) return;
 
     const detected = detectMediaAtPoint(clientX, clientY);
     if (detected) {
@@ -4413,7 +4552,7 @@
   }
 
   function handleMouseMove(e) {
-    if (!hoverEnabled) return;
+    if (!isHoverActive()) return;
     lastPointer.x = e.clientX;
     lastPointer.y = e.clientY;
 
@@ -4467,9 +4606,12 @@
   window.addEventListener('scroll', handleScrollOrResize, { passive: true, capture: true });
   window.addEventListener('resize', handleScrollOrResize, { passive: true });
 
-  // v4.0.0 Shortcut `Alt + D`: download hovered media or largest playing video in viewport!
+  // Shortcut (`Alt + D` or `Alt + Shift + D` configurable in Settings): download hovered media or largest playing video!
   document.addEventListener('keydown', async (e) => {
-    if (!e || !e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+    if (!userSettings.hotkeyEnabled || isCurrentDomainDisabled()) return;
+    if (!e || !e.altKey || e.ctrlKey || e.metaKey) return;
+    const requireShift = userSettings.hotkeyCombo === 'Alt+Shift+D';
+    if (Boolean(e.shiftKey) !== requireShift) return;
     if (e.key !== 'd' && e.key !== 'D' && e.code !== 'KeyD') return;
     const t = e.target;
     if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
@@ -4523,6 +4665,8 @@
           isFacebook: Boolean(info.isFacebook),
           fbPostUrl: info.fbPostUrl || '',
           fbVideoId: info.fbVideoId || '',
+          fbHdUrl: info.fbHdUrl || '',
+          fbSdUrl: info.fbSdUrl || '',
           fbTitle: info.fbTitle || '',
           fallbackVideoUrl: info.fallbackVideoUrl || '',
           fallbackAudioUrl: info.fallbackAudioUrl || '',
@@ -4694,6 +4838,7 @@
                 frameOrigin: message.item.frameOrigin || (inferredSwHls ? window.location.origin : ''),
               };
           networkMediaMap.set(mKey, mergedItem);
+          pruneMapSize(networkMediaMap, 250);
           if (activeMediaInfo && activeTargetEl && activeMediaInfo.mediaType === 'VID') {
             if (
               activeMediaInfo.isYouTube ||
@@ -4723,6 +4868,9 @@
               __smarthoverHlsFetchCmd: 'START',
               hlsJobId: message.hlsJobId,
               m3u8Url: message.m3u8Url,
+              startConcurrency: message.startConcurrency,
+              maxConcurrency: message.maxConcurrency,
+              slidingWindow: message.slidingWindow,
             },
             '*'
           );
@@ -4759,6 +4907,7 @@
               fetchJobId: message.fetchJobId,
               url: message.url,
               chunkSize: message.chunkSize || 2 * 1024 * 1024,
+              concurrency: message.concurrency || 4,
             },
             '*'
           );
@@ -4831,7 +4980,13 @@
           showMiniToast(
             message.filename ? `Đã lưu luồng ghi trực tiếp: ${message.filename}` : 'Đã lưu video ghi trực tiếp vào Downloads!',
             'success',
-            5000
+            6000,
+            {
+              filePath: message.filePath || '',
+              filename: message.filename || '',
+              downloadsDir: message.downloadsDir || 'Downloads',
+              downloadId: typeof message.downloadId === 'number' ? message.downloadId : undefined,
+            }
           );
         } else if (message.state === 'error') {
           liveCaptureState = {
@@ -4905,6 +5060,7 @@
               filePath: message.filePath || '',
               filename: message.filename || '',
               downloadsDir: message.downloadsDir || 'Downloads',
+              downloadId: typeof message.downloadId === 'number' ? message.downloadId : undefined,
             }
           );
         } else if (message.state === 'error' && prevState !== 'error') {

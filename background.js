@@ -24,28 +24,34 @@ const MIN_NETWORK_BYTES = 10 * 1024; // 10KB threshold (bypassed for .m3u8 & goo
 const MAX_ITEMS_PER_TAB = 250;
 const OBJECT_URL_FALLBACK_TTL_MS = 10 * 60 * 1000;
 const DOWNLOAD_CTX_TTL_MS = 5 * 60 * 1000;
-const HLS_BATCH_CONCURRENCY = 5;
+const HLS_BATCH_CONCURRENCY = 8;
 const HLS_MAX_RETRIES = 2;
-const BROWSER_HLS_START_CONCURRENCY = 4;          // Start at 4 workers on CDN -> scale 6 / shrink 2
+const BROWSER_HLS_START_CONCURRENCY = 4;          // Start at 4 workers on CDN -> rapidly scale up / shrink 2
 const BROWSER_HLS_MIN_CONCURRENCY = 2;
-const BROWSER_HLS_MAX_CONCURRENCY = 6;
-const BROWSER_HLS_DEGRADED_SPACING_MS = 300;
-const BROWSER_HLS_CONCURRENCY = 6;
+const BROWSER_HLS_MAX_CONCURRENCY = 12;
+const BROWSER_HLS_DEGRADED_SPACING_MS = 250;
+const BROWSER_HLS_CONCURRENCY = 10;
 const BROWSER_SEG_MAX_RETRIES = 3;
 const DIRECT_STREAM_CHUNK_BYTES = 2 * 1024 * 1024; // 2MB streaming chunks for single MP4/WebM
+const MULTIPART_MIN_BYTES = 4 * 1024 * 1024;       // Enable IDM-style multi-connection Range >= 4MB
+const MULTIPART_CHUNK_BYTES = 2 * 1024 * 1024;     // 2MB range slices per parallel worker
 const SEGMENT_FETCH_TIMEOUT_MS = 25000;            // 25s idle/header timeout per segment/playlist fetch
 const IDLE_SEGMENT_TIMEOUT_MS = 25000;             // 25s inactivity timeout (reset on every received byte!)
 const BRIDGE_SEGMENT_TIMEOUT_MS = 30000;           // 30s timeout for Bridge /remux/segment
 const BRIDGE_FINISH_TIMEOUT_MS = 180000;           // 180s timeout for Bridge /remux/finish
 const STALL_WATCHDOG_MS = 60000;                   // 60s smart stall watchdog across all download tiers
-const RETRY_BACKOFF_MS = [1000, 2000, 4000];       // Exponential retry backoff (1s -> 2s -> 4s)
-const RESCUE_BACKOFF_MS = [2000, 4000, 6000];      // Sequential rescue pass delays (2s -> 4s -> 6s)
+const RETRY_BACKOFF_MS = [800, 1600, 3200];        // Exponential retry backoff (0.8s -> 1.6s -> 3.2s)
+const RESCUE_BACKOFF_MS = [1500, 3000, 5000];      // Sequential rescue pass delays (1.5s -> 3s -> 5s)
 const MAX_MANAGED_HISTORY = 20;
 
 const BRIDGE_BASE_URL = 'http://127.0.0.1:17890';
 const BRIDGE_HEALTH_TIMEOUT_MS = 3500;
 const BRIDGE_HEALTH_RETRY_DELAY_MS = 250;
+const BRIDGE_HEALTH_CACHE_TTL_MS = 2000;
 const BRIDGE_POLL_INTERVAL_MS = 500;
+
+/** Online-only short-TTL cache for checkBridgeHealth() (invalidated on UPDATE_YTDLP or bridgeUrl change) */
+let bridgeHealthCache = null;
 
 /** @type {Map<string, object>} */
 const activeBridgePollers = new Map();
@@ -134,8 +140,10 @@ function upsertManagedJob(jobId, patch = {}) {
     filename: '',
     filePath: '',
     downloadsDir: '',
+    downloadId: null,
     fileSize: 0,
     error: '',
+    errorCode: '',
     bytesTotal: 0,
     speedWindowStart: now,
     speedWindowBytes: 0,
@@ -194,6 +202,21 @@ function recordManagedJobBytes(jobId, deltaBytes) {
   return job;
 }
 
+function migrateManagedJobId(oldId, newId, patch = {}) {
+  if (!newId) return null;
+  if (oldId && oldId !== newId && managedJobs.has(oldId)) {
+    const prev = managedJobs.get(oldId);
+    managedJobs.delete(oldId);
+    return upsertManagedJob(newId, {
+      ...prev,
+      ...patch,
+      jobId: newId,
+      localJobId: prev.localJobId || oldId,
+    });
+  }
+  return upsertManagedJob(newId, patch);
+}
+
 function serializeManagedJob(job) {
   return {
     jobId: job.jobId,
@@ -213,8 +236,10 @@ function serializeManagedJob(job) {
     filename: job.filename || '',
     filePath: job.filePath || '',
     downloadsDir: job.downloadsDir || '',
+    downloadId: typeof job.downloadId === 'number' ? job.downloadId : null,
     fileSize: job.fileSize || 0,
     error: job.error || '',
+    errorCode: job.errorCode || '',
     canRetry: Boolean(job.state === 'error' && job.retryPayload),
     createdAt: job.createdAt || 0,
     updatedAt: job.updatedAt || 0,
@@ -263,7 +288,224 @@ const liveCaptureRequestRanges = new Map();
 const DEFAULT_SETTINGS = {
   hoverEnabled: true,
   minDimension: 48,
+  speedProfile: 'balanced',           // 'safe' | 'balanced' | 'turbo'
+  hlsConcurrency: 16,                 // 2..24
+  ytDlpFragments: 8,                  // 4..16
+  multiPartEnabled: true,             // IDM-style parallel Range download for direct MP4/WebM >= 4MB
+  multiPartConnections: 6,            // 2..8
+  rateLimit: '',                      // '' (unlimited) | '2M' | '5M' | '10M' | '20M'
+  useAria2c: false,                   // Use aria2c external downloader in yt-dlp if installed
+  defaultQuality: 'best',             // 'best' | '1080' | '720' | '480' | 'audio'
+  filenameTemplate: 'domain_title_time', // 'domain_title_time' | 'title_time' | 'title_only'
+  customSubfolder: '',                // Optional subfolder inside Downloads (e.g. 'SmartHover')
+  bridgeUrl: BRIDGE_BASE_URL,
+  pillPosition: 'top-right',          // 'top-right' | 'top-left' | 'bottom-right' | 'bottom-left'
+  pillOpacity: 0.65,                  // 0.4 | 0.65 | 0.85 | 1.0
+  showHighlightBox: true,
+  showToasts: true,
+  hotkeyEnabled: true,
+  hotkeyCombo: 'Alt+D',               // 'Alt+D' | 'Alt+Shift+D'
+  disabledDomains: [],
 };
+
+let appSettings = { ...DEFAULT_SETTINGS };
+
+function sanitizeBridgeUrl(raw) {
+  if (typeof raw !== 'string') return BRIDGE_BASE_URL;
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  try {
+    const u = new URL(trimmed);
+    if (u.protocol !== 'http:') return BRIDGE_BASE_URL;
+    if (u.hostname !== '127.0.0.1' && u.hostname !== 'localhost') return BRIDGE_BASE_URL;
+    const portNum = parseInt(u.port || '17890', 10);
+    if (!Number.isInteger(portNum) || portNum < 1024 || portNum > 65535) return BRIDGE_BASE_URL;
+    return `http://${u.hostname}:${portNum}`;
+  } catch (_) {
+    return BRIDGE_BASE_URL;
+  }
+}
+
+function getBridgeBaseUrl() {
+  return sanitizeBridgeUrl(appSettings.bridgeUrl || BRIDGE_BASE_URL);
+}
+
+function sanitizeSubfolderPath(raw) {
+  if (typeof raw !== 'string') return '';
+  return raw
+    .replace(/\\/g, '/')
+    .split('/')
+    .map((seg) => sanitizeSegment(seg, 40, ''))
+    .filter((seg) => seg && seg !== '.' && seg !== '..')
+    .slice(0, 3)
+    .join('/');
+}
+
+function normalizeSettingsPatch(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const next = { ...appSettings };
+  if (typeof src.hoverEnabled === 'boolean') next.hoverEnabled = src.hoverEnabled;
+  if (src.minDimension !== undefined) {
+    const n = parseInt(src.minDimension, 10);
+    if (Number.isFinite(n)) next.minDimension = Math.min(400, Math.max(16, n));
+  }
+  if (src.speedProfile === 'safe' || src.speedProfile === 'balanced' || src.speedProfile === 'turbo') {
+    next.speedProfile = src.speedProfile;
+  }
+  if (src.hlsConcurrency !== undefined) {
+    const n = parseInt(src.hlsConcurrency, 10);
+    if (Number.isFinite(n)) next.hlsConcurrency = Math.min(24, Math.max(2, n));
+  }
+  if (src.ytDlpFragments !== undefined) {
+    const n = parseInt(src.ytDlpFragments, 10);
+    if (Number.isFinite(n)) next.ytDlpFragments = Math.min(16, Math.max(1, n));
+  }
+  if (typeof src.multiPartEnabled === 'boolean') next.multiPartEnabled = src.multiPartEnabled;
+  if (src.multiPartConnections !== undefined) {
+    const n = parseInt(src.multiPartConnections, 10);
+    if (Number.isFinite(n)) next.multiPartConnections = Math.min(8, Math.max(2, n));
+  }
+  if (typeof src.rateLimit === 'string') {
+    const clean = src.rateLimit.trim().toUpperCase();
+    next.rateLimit = /^\d+(?:\.\d+)?[KMG]?$/.test(clean) ? clean : '';
+  }
+  if (typeof src.useAria2c === 'boolean') next.useAria2c = src.useAria2c;
+  if (['best', '1080', '720', '480', 'audio'].includes(src.defaultQuality)) {
+    next.defaultQuality = src.defaultQuality;
+  }
+  if (['domain_title_time', 'title_time', 'title_only'].includes(src.filenameTemplate)) {
+    next.filenameTemplate = src.filenameTemplate;
+  }
+  if (typeof src.customSubfolder === 'string') {
+    next.customSubfolder = sanitizeSubfolderPath(src.customSubfolder);
+  }
+  if (typeof src.bridgeUrl === 'string') {
+    const cleanUrl = sanitizeBridgeUrl(src.bridgeUrl);
+    if (cleanUrl !== next.bridgeUrl) bridgeHealthCache = null;
+    next.bridgeUrl = cleanUrl;
+  }
+  if (['top-right', 'top-left', 'bottom-right', 'bottom-left'].includes(src.pillPosition)) {
+    next.pillPosition = src.pillPosition;
+  }
+  if (src.pillOpacity !== undefined) {
+    const op = parseFloat(src.pillOpacity);
+    if (Number.isFinite(op)) next.pillOpacity = Math.min(1, Math.max(0.25, op));
+  }
+  if (typeof src.showHighlightBox === 'boolean') next.showHighlightBox = src.showHighlightBox;
+  if (typeof src.showToasts === 'boolean') next.showToasts = src.showToasts;
+  if (typeof src.hotkeyEnabled === 'boolean') next.hotkeyEnabled = src.hotkeyEnabled;
+  if (src.hotkeyCombo === 'Alt+D' || src.hotkeyCombo === 'Alt+Shift+D') {
+    next.hotkeyCombo = src.hotkeyCombo;
+  }
+  if (Array.isArray(src.disabledDomains)) {
+    const uniq = [];
+    const seen = new Set();
+    for (const d of src.disabledDomains) {
+      const clean = String(d || '').trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
+      if (clean && !seen.has(clean) && uniq.length < 200) {
+        seen.add(clean);
+        uniq.push(clean);
+      }
+    }
+    next.disabledDomains = uniq;
+  }
+  return next;
+}
+
+function getSpeedTuning() {
+  const profile = appSettings.speedProfile || 'balanced';
+  const userHls = Math.min(24, Math.max(2, parseInt(appSettings.hlsConcurrency, 10) || 16));
+  const userYtFrags = Math.min(16, Math.max(1, parseInt(appSettings.ytDlpFragments, 10) || 8));
+  const userMpConns = Math.min(8, Math.max(2, parseInt(appSettings.multiPartConnections, 10) || 6));
+
+  if (profile === 'safe') {
+    return {
+      profile,
+      t1Start: 4,
+      t1Max: Math.min(8, Math.max(4, Math.floor(userHls / 2))),
+      t1Window: 16,
+      t2Start: 4,
+      t2Max: Math.min(8, userHls),
+      ytDlpFragments: Math.min(6, userYtFrags),
+      httpChunkSize: '',
+      multiPartEnabled: Boolean(appSettings.multiPartEnabled),
+      multiPartConnections: Math.min(4, userMpConns),
+      rangeChunkBytes: DIRECT_STREAM_CHUNK_BYTES,
+      rangeWorkers: 3,
+      rateLimit: appSettings.rateLimit || '',
+      useAria2c: Boolean(appSettings.useAria2c),
+      subfolder: appSettings.customSubfolder || '',
+    };
+  }
+  if (profile === 'turbo') {
+    return {
+      profile,
+      t1Start: 12,
+      t1Max: Math.max(24, userHls),
+      t1Window: 32,
+      t2Start: Math.min(12, Math.max(8, Math.round(userHls / 2))),
+      t2Max: Math.max(16, userHls),
+      ytDlpFragments: Math.max(12, userYtFrags),
+      httpChunkSize: '10M',
+      multiPartEnabled: Boolean(appSettings.multiPartEnabled),
+      multiPartConnections: Math.max(6, userMpConns),
+      rangeChunkBytes: 4 * 1024 * 1024,
+      rangeWorkers: 6,
+      rateLimit: appSettings.rateLimit || '',
+      useAria2c: Boolean(appSettings.useAria2c),
+      subfolder: appSettings.customSubfolder || '',
+    };
+  }
+  // balanced (default): fast T1 SW (8 -> 16+), smooth T2 BG (4 -> 16+) with aggressive ramp-up
+  return {
+    profile: 'balanced',
+    t1Start: 8,
+    t1Max: Math.max(16, userHls),
+    t1Window: 24,
+    t2Start: BROWSER_HLS_START_CONCURRENCY,
+    t2Max: Math.max(16, userHls),
+    ytDlpFragments: Math.max(8, userYtFrags),
+    httpChunkSize: '10M',
+    multiPartEnabled: Boolean(appSettings.multiPartEnabled),
+    multiPartConnections: Math.max(6, userMpConns),
+    rangeChunkBytes: 4 * 1024 * 1024,
+    rangeWorkers: 4,
+    rateLimit: appSettings.rateLimit || '',
+    useAria2c: Boolean(appSettings.useAria2c),
+    subfolder: appSettings.customSubfolder || '',
+  };
+}
+
+async function loadAppSettings() {
+  try {
+    const stored = await browser.storage.local.get(Object.keys(DEFAULT_SETTINGS));
+    appSettings = normalizeSettingsPatch(stored);
+  } catch (_) {
+    appSettings = { ...DEFAULT_SETTINGS };
+  }
+  return appSettings;
+}
+
+loadAppSettings();
+
+if (browser.storage && browser.storage.onChanged && typeof browser.storage.onChanged.addListener === 'function') {
+  browser.storage.onChanged.addListener((changes, area) => {
+    if (area !== 'local' || !changes) return;
+    const patch = {};
+    for (const [k, ch] of Object.entries(changes)) {
+      if (Object.prototype.hasOwnProperty.call(DEFAULT_SETTINGS, k) && ch && ch.newValue !== undefined) {
+        patch[k] = ch.newValue;
+      }
+    }
+    if (Object.keys(patch).length > 0) {
+      appSettings = normalizeSettingsPatch(patch);
+    }
+  });
+}
+
+/** Short-lived cache of parsed M3U8 playlists (5 min) so M3U8_DOWNLOAD_RANGE avoids redundant re-fetch */
+const m3u8ParsedCache = new Map();
+/** Active M3U8 Analyzer download controllers keyed by jobId */
+const activeM3u8Jobs = new Map();
 
 /** @type {Map<number, Map<string, object>>} */
 const tabMediaMap = new Map();
@@ -1249,7 +1491,7 @@ browser.webRequest.onBeforeSendHeaders.addListener(
     if (!details || !details.url || !Array.isArray(details.requestHeaders)) return;
 
     // Skip local companion bridge requests
-    if (details.url.startsWith(BRIDGE_BASE_URL)) return;
+    if (details.url.startsWith(getBridgeBaseUrl())) return;
 
     // 1. Capture exact headers Firefox's video player sends on normal tab media requests + track Range: bytes=0- playback start!
     if (details.tabId >= 0) {
@@ -2069,7 +2311,18 @@ function buildCleanFilename({ pageUrl, pageTitle, url, ext, mimeType, format, me
   const suffix = typeof batchIndex === 'number' ? `_${String(batchIndex + 1).padStart(2, '0')}` : '';
   const safeExt = resolveExtension({ ext, mimeType, format, url, mediaType });
 
-  return `${safeDomain}_${safeTitle}${qTag}_${ts}${suffix}.${safeExt}`;
+  const tpl = appSettings.filenameTemplate || 'domain_title_time';
+  let baseName;
+  if (tpl === 'title_only') {
+    baseName = `${safeTitle}${qTag}${suffix}.${safeExt}`;
+  } else if (tpl === 'title_time') {
+    baseName = `${safeTitle}${qTag}_${ts}${suffix}.${safeExt}`;
+  } else {
+    baseName = `${safeDomain}_${safeTitle}${qTag}_${ts}${suffix}.${safeExt}`;
+  }
+
+  const sub = sanitizeSubfolderPath(appSettings.customSubfolder || '');
+  return sub ? `${sub}/${baseName}` : baseName;
 }
 
 function formatDownloadErrorShort(rawError) {
@@ -2132,7 +2385,7 @@ browser.webRequest.onHeadersReceived.addListener(
       }
 
       // Record exact Content-Range byte offsets for active REC sessions (HTTP 206 MP4 / direct video capture)
-      if (activeLiveCaptures.has(tabId) && !isYouTubeDomain(details.url) && !details.url.startsWith(BRIDGE_BASE_URL)) {
+      if (activeLiveCaptures.has(tabId) && !isYouTubeDomain(details.url) && !details.url.startsWith(getBridgeBaseUrl())) {
         const cr = parseContentRangeHeader(details.responseHeaders);
         const isVideoOrAudioCt = /^(?:video|audio)\//i.test(rawContentType);
         const is206 = details.statusCode === 206 && Boolean(cr);
@@ -2418,6 +2671,9 @@ browser.tabs.onRemoved.addListener((tabId) => {
   tabYouTubeMap.delete(tabId);
   tabSpaEpochMap.delete(tabId);
   clearTabAuthHeaders(tabId);
+  if (activeLiveCaptures.size === 0 && liveCaptureRequestRanges.size > 0) {
+    liveCaptureRequestRanges.clear();
+  }
   if (browser.storage && browser.storage.session) {
     browser.storage.session.remove(sessionKey(tabId)).catch(() => {});
   }
@@ -2432,9 +2688,13 @@ browser.tabs.onUpdated.addListener((tabId, changeInfo) => {
       activeLiveCaptures.delete(tabId);
     }
     tabMediaMap.delete(tabId);
+    clearFrameScopedMediaForTab(tabId);
     tabYouTubeMap.delete(tabId);
     tabSpaEpochMap.delete(tabId);
     clearTabAuthHeaders(tabId);
+    if (activeLiveCaptures.size === 0 && liveCaptureRequestRanges.size > 0) {
+      liveCaptureRequestRanges.clear();
+    }
     if (browser.storage && browser.storage.session) {
       browser.storage.session.remove(sessionKey(tabId)).catch(() => {});
     }
@@ -2558,17 +2818,24 @@ browser.downloads.onChanged.addListener(async (delta) => {
 // HLS (.m3u8) Playlist Parser, Segment Downloader & Merger
 // ---------------------------------------------------------------------------
 
-async function fetchWithReferer(url, referer, origin, tabId = -1, responseType = 'arrayBuffer') {
+async function fetchWithReferer(url, referer, origin, tabId = -1, responseType = 'arrayBuffer', signal = null) {
   const urlKey = registerDownloadContext(url, referer, origin, tabId);
   try {
-    const resp = await fetch(url, {
-      credentials: 'include',
-      cache: 'no-store',
-    });
+    const resp = await fetchWithTimeout(
+      url,
+      {
+        credentials: 'include',
+        cache: 'no-store',
+      },
+      IDLE_SEGMENT_TIMEOUT_MS,
+      signal
+    );
     if (!resp.ok) {
       throw new Error(`HTTP ${resp.status}`);
     }
-    return responseType === 'text' ? await resp.text() : await resp.arrayBuffer();
+    return await readResponseWithIdleTimeout(resp, responseType === 'text' ? 'text' : 'arrayBuffer', signal, {
+      idleTimeoutMs: IDLE_SEGMENT_TIMEOUT_MS,
+    });
   } finally {
     unregisterDownloadContext(urlKey);
   }
@@ -2724,12 +2991,18 @@ async function fetchSegmentWithRetry(seg, referer, origin, tabId, keyCache) {
       const rawBuf = await fetchWithReferer(seg.url, referer, origin, tabId, 'arrayBuffer');
 
       if (seg.key && seg.key.method === 'AES-128' && seg.key.uri) {
-        let cryptoKey = keyCache.get(seg.key.uri);
-        if (!cryptoKey) {
-          const keyBytes = await fetchWithReferer(seg.key.uri, referer, origin, tabId, 'arrayBuffer');
-          cryptoKey = await crypto.subtle.importKey('raw', keyBytes, { name: 'AES-CBC' }, false, ['decrypt']);
-          keyCache.set(seg.key.uri, cryptoKey);
+        let keyPromise = keyCache.get(seg.key.uri);
+        if (!keyPromise) {
+          keyPromise = (async () => {
+            const keyBytes = await fetchWithReferer(seg.key.uri, referer, origin, tabId, 'arrayBuffer');
+            return await crypto.subtle.importKey('raw', keyBytes, { name: 'AES-CBC' }, false, ['decrypt']);
+          })();
+          keyCache.set(seg.key.uri, keyPromise);
+          keyPromise.catch(() => {
+            if (keyCache.get(seg.key.uri) === keyPromise) keyCache.delete(seg.key.uri);
+          });
         }
+        const cryptoKey = await keyPromise;
         const iv = buildAesIv(seg.key.ivHex, seg.sequence);
         const decrypted = await crypto.subtle.decrypt({ name: 'AES-CBC', iv }, cryptoKey, rawBuf);
         return new Uint8Array(decrypted);
@@ -2812,34 +3085,48 @@ async function handleHlsDownload({
 
     const orderedSegments = new Array(segments.length);
     const keyCache = new Map();
+    const tuning = getSpeedTuning();
+    const poolSize = Math.min(segments.length, Math.min(12, Math.max(HLS_BATCH_CONCURRENCY, tuning.t2Max)));
+    let nextIdx = 0;
     let completed = 0;
+    let lastPct = -1;
+    let firstError = null;
 
-    for (let start = 0; start < segments.length; start += HLS_BATCH_CONCURRENCY) {
-      const slice = segments.slice(start, start + HLS_BATCH_CONCURRENCY);
-      const batchBuffers = await Promise.all(
-        slice.map((seg) => fetchSegmentWithRetry(seg, pageUrl, origin, tabId, keyCache))
-      );
-      for (let j = 0; j < batchBuffers.length; j++) {
-        orderedSegments[start + j] = batchBuffers[j];
-        completed++;
+    const workers = Array.from({ length: poolSize }, async () => {
+      while (!firstError) {
+        const idx = nextIdx++;
+        if (idx >= segments.length) break;
+        try {
+          const segBytes = await fetchSegmentWithRetry(segments[idx], pageUrl, origin, tabId, keyCache);
+          orderedSegments[idx] = segBytes;
+          completed++;
+          const pct = Math.min(99, Math.round((completed / segments.length) * 100));
+          if (pct !== lastPct) {
+            lastPct = pct;
+            await setStatusBadge(tabId, `${pct}%`, '#0EA5E9');
+            if (emitBridgeEvents) {
+              broadcastBridgeProgress(tabId, {
+                type: 'BRIDGE_DOWNLOAD_PROGRESS',
+                jobId,
+                localJobId: jobId,
+                videoId: '',
+                targetUrl: url,
+                viaBrowserRemux: true,
+                state: 'downloading',
+                percent: pct,
+                filename: '',
+                error: '',
+              });
+            }
+          }
+        } catch (err) {
+          if (!firstError) firstError = err;
+          break;
+        }
       }
-      const pct = Math.min(99, Math.round((completed / segments.length) * 100));
-      await setStatusBadge(tabId, `${pct}%`, '#0EA5E9');
-      if (emitBridgeEvents) {
-        broadcastBridgeProgress(tabId, {
-          type: 'BRIDGE_DOWNLOAD_PROGRESS',
-          jobId,
-          localJobId: jobId,
-          videoId: '',
-          targetUrl: url,
-          viaBrowserRemux: true,
-          state: 'downloading',
-          percent: pct,
-          filename: '',
-          error: '',
-        });
-      }
-    }
+    });
+    await Promise.all(workers);
+    if (firstError) throw firstError;
 
     for (const segBytes of orderedSegments) {
       parts.push(segBytes);
@@ -2874,6 +3161,7 @@ async function handleHlsDownload({
         state: 'done',
         percent: 100,
         filename,
+        downloadId: result && typeof result.downloadId === 'number' ? result.downloadId : null,
         error: '',
       });
     }
@@ -2937,6 +3225,7 @@ function buildYtDlpCommand(targetUrlOrId, referer = '') {
 async function collectCookiesForBridge(urls, cookieStoreId) {
   if (!browser.cookies || typeof browser.cookies.getAll !== 'function') return '';
   const cookieMap = new Map();
+  const uniqueUrls = [];
   const seenUrls = new Set();
 
   for (const rawUrl of urls) {
@@ -2944,20 +3233,28 @@ async function collectCookiesForBridge(urls, cookieStoreId) {
     if (isYouTubeDomain(rawUrl)) continue; // Avoid leaking YouTube cookies unless needed; yt-dlp uses public/PO-token flow
     if (seenUrls.has(rawUrl)) continue;
     seenUrls.add(rawUrl);
+    uniqueUrls.push(rawUrl);
+  }
 
-    try {
-      const query = { url: rawUrl };
-      if (cookieStoreId) query.storeId = cookieStoreId;
-      const cookies = await browser.cookies.getAll(query);
-      if (Array.isArray(cookies)) {
-        for (const c of cookies) {
-          if (c && c.name && typeof c.value === 'string' && !cookieMap.has(c.name)) {
-            cookieMap.set(c.name, c.value);
-          }
+  const results = await Promise.all(
+    uniqueUrls.map(async (rawUrl) => {
+      try {
+        const query = { url: rawUrl };
+        if (cookieStoreId) query.storeId = cookieStoreId;
+        return await browser.cookies.getAll(query);
+      } catch (_) {
+        return [];
+      }
+    })
+  );
+
+  for (const cookies of results) {
+    if (Array.isArray(cookies)) {
+      for (const c of cookies) {
+        if (c && c.name && typeof c.value === 'string' && !cookieMap.has(c.name)) {
+          cookieMap.set(c.name, c.value);
         }
       }
-    } catch (_) {
-      // Ignore cookie read errors for restricted URLs
     }
   }
 
@@ -3032,7 +3329,7 @@ async function cancelBridgeDownloadJob(jobId) {
   if (!jobId) return;
   try {
     await fetchWithTimeout(
-      `${BRIDGE_BASE_URL}/cancel/${encodeURIComponent(jobId)}`,
+      `${getBridgeBaseUrl()}/cancel/${encodeURIComponent(jobId)}`,
       { method: 'POST' },
       2500
     );
@@ -3045,28 +3342,34 @@ async function collectDomainCookies(domains, defaultDomain, cookieStoreId) {
   }
   const seen = new Map();
   const runQueries = async (useStoreId) => {
-    for (const dom of domains) {
-      const query = { domain: dom };
-      if (useStoreId && cookieStoreId) query.storeId = cookieStoreId;
-      try {
-        const list = await browser.cookies.getAll(query);
-        if (Array.isArray(list)) {
-          for (const c of list) {
-            if (!c || !c.name || typeof c.value !== 'string') continue;
-            const key = `${c.domain || defaultDomain}|${c.name}`;
-            if (!seen.has(key)) {
-              seen.set(key, {
-                domain: c.domain || defaultDomain,
-                path: c.path || '/',
-                secure: Boolean(c.secure),
-                expirationDate: c.expirationDate || 0,
-                name: c.name,
-                value: c.value,
-              });
-            }
+    const lists = await Promise.all(
+      domains.map(async (dom) => {
+        const query = { domain: dom };
+        if (useStoreId && cookieStoreId) query.storeId = cookieStoreId;
+        try {
+          return await browser.cookies.getAll(query);
+        } catch (_) {
+          return [];
+        }
+      })
+    );
+    for (const list of lists) {
+      if (Array.isArray(list)) {
+        for (const c of list) {
+          if (!c || !c.name || typeof c.value !== 'string') continue;
+          const key = `${c.domain || defaultDomain}|${c.name}`;
+          if (!seen.has(key)) {
+            seen.set(key, {
+              domain: c.domain || defaultDomain,
+              path: c.path || '/',
+              secure: Boolean(c.secure),
+              expirationDate: c.expirationDate || 0,
+              name: c.name,
+              value: c.value,
+            });
           }
         }
-      } catch (_) {}
+      }
     }
   };
 
@@ -3105,7 +3408,7 @@ async function collectFacebookCookies(cookieStoreId) {
 async function probeBridgeHealthOnce() {
   try {
     const resp = await fetchWithTimeout(
-      `${BRIDGE_BASE_URL}/health`,
+      `${getBridgeBaseUrl()}/health`,
       { method: 'GET', cache: 'no-store' },
       BRIDGE_HEALTH_TIMEOUT_MS
     );
@@ -3122,6 +3425,7 @@ async function probeBridgeHealthOnce() {
       version: data.version || '',
       hasYtDlp: Boolean(data.hasYtDlp),
       hasFfmpeg: Boolean(data.hasFfmpeg),
+      hasAria2c: Boolean(data.hasAria2c),
       hasImpersonate: Boolean(data.hasImpersonate),
       ytDlpVersion: data.ytDlpVersion || '',
       ffmpegPath: data.ffmpegPath || '',
@@ -3138,12 +3442,28 @@ async function probeBridgeHealthOnce() {
   }
 }
 
-async function checkBridgeHealth() {
+async function checkBridgeHealth(forceRefresh = false) {
+  const now = Date.now();
+  if (
+    !forceRefresh &&
+    bridgeHealthCache &&
+    bridgeHealthCache.online &&
+    now - (bridgeHealthCache.checkedAt || 0) < BRIDGE_HEALTH_CACHE_TTL_MS
+  ) {
+    return bridgeHealthCache;
+  }
   const first = await probeBridgeHealthOnce();
-  if (first.online) return first;
+  if (first.online) {
+    bridgeHealthCache = { ...first, checkedAt: Date.now() };
+    return first;
+  }
   await new Promise((r) => setTimeout(r, BRIDGE_HEALTH_RETRY_DELAY_MS));
   const second = await probeBridgeHealthOnce();
-  if (second.online) return second;
+  if (second.online) {
+    bridgeHealthCache = { ...second, checkedAt: Date.now() };
+    return second;
+  }
+  bridgeHealthCache = null;
   return {
     ...second,
     reason: second.reason || first.reason || 'unreachable',
@@ -3257,8 +3577,10 @@ function broadcastBridgeProgress(tabId, payload) {
       filename: payload.filename || (existing && existing.filename) || '',
       filePath: payload.filePath || (existing && existing.filePath) || '',
       downloadsDir: payload.downloadsDir || (existing && existing.downloadsDir) || '',
+      downloadId: typeof payload.downloadId === 'number' ? payload.downloadId : (existing && typeof existing.downloadId === 'number' ? existing.downloadId : null),
       fileSize: typeof payload.fileSize === 'number' ? payload.fileSize : (existing ? (existing.fileSize || 0) : 0),
       error: payload.error || '',
+      errorCode: payload.errorCode || (existing ? (existing.errorCode || '') : ''),
       retryPayload: (existing && existing.retryPayload) || null,
     });
     if (enriched && !payload.tier) payload = { ...payload, tier: enriched.tier };
@@ -3362,7 +3684,7 @@ function startBridgeStatusPolling({
     if (cancelled) return;
     try {
       const resp = await fetchWithTimeout(
-        `${BRIDGE_BASE_URL}/status/${encodeURIComponent(jobId)}`,
+        `${getBridgeBaseUrl()}/status/${encodeURIComponent(jobId)}`,
         { method: 'GET', cache: 'no-store' },
         3000
       );
@@ -3879,7 +4201,7 @@ async function postBinaryToBridgeRemux(
   }
 
   const resp = await fetchWithTimeout(
-    `${BRIDGE_BASE_URL}/remux/segment/${encodeURIComponent(bridgeJobId)}?${qs.toString()}`,
+    `${getBridgeBaseUrl()}/remux/segment/${encodeURIComponent(bridgeJobId)}?${qs.toString()}`,
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/octet-stream' },
@@ -3937,22 +4259,26 @@ async function downloadViaInPageRangeFetch(mediaInfo, jobMeta) {
   };
 
   try {
+    const tuning = getSpeedTuning();
     emitProgress('switching', 0, '', '');
     await setStatusBadge(tabId, 'RNG', '#6366F1');
 
-    // 1. Initialize random-access offset file on Local Bridge v2.2.0
+    // 1. Initialize random-access offset file on Local Bridge
     const initResp = await fetchWithTimeout(
-      `${BRIDGE_BASE_URL}/remux/init`,
+      `${getBridgeBaseUrl()}/remux/init`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           title,
+          url: targetUrl,
+          tier: 'T1 Range',
           ext: outExt,
           isFmp4: false,
           isDirectSingle: true,
           isOffsetMode: true,
           totalSegments: 0,
+          subfolder: tuning.subfolder || undefined,
         }),
       },
       5000
@@ -3962,6 +4288,16 @@ async function downloadViaInPageRangeFetch(mediaInfo, jobMeta) {
       throw new Error((initData && initData.error) || 'Không khởi tạo được /remux/init trên Bridge.');
     }
     bridgeJobId = initData.jobId;
+    migrateManagedJobId(fetchJobId, bridgeJobId, {
+      localJobId: fetchJobId,
+      title,
+      targetUrl,
+      tabId,
+      frameId,
+      tier: 'T1 Range',
+      state: 'downloading',
+      percent: 0,
+    });
 
     // 2. Register Sec-Fetch-Dest: video override for this URL (handles both page & Service Worker sub-requests)
     const captured = lookupCapturedHeaders(targetUrl, tabId);
@@ -4008,7 +4344,7 @@ async function downloadViaInPageRangeFetch(mediaInfo, jobMeta) {
         .sendMessage(tabId, { type: 'CANCEL_INPAGE_RANGE_FETCH', fetchJobId }, { frameId })
         .catch(() => {});
       await cancelBridgeRemuxJob(bridgeJobId);
-      emitProgress('error', 0, '', 'Tiến trình bị treo quá 35s — bấm thử lại', { suggestLiveCapture: true });
+      emitProgress('error', 0, '', 'Tiến trình bị treo quá 60s — bấm thử lại', { suggestLiveCapture: true });
       await setStatusBadge(tabId, '!', '#EF4444');
     });
 
@@ -4024,27 +4360,20 @@ async function downloadViaInPageRangeFetch(mediaInfo, jobMeta) {
     });
     activeBrowserRemuxJobs.set(bridgeJobId, activeBrowserRemuxJobs.get(fetchJobId));
 
-    // 3. Instruct page-hook.js (via content.js) to run sequential 2MB Range fetch inside page context
+    // 3. Instruct page-hook.js (via content.js) to run parallel/pipelined Range fetch inside page context
     let startAck = null;
+    const rangeStartMsg = {
+      type: 'START_INPAGE_RANGE_FETCH',
+      fetchJobId,
+      url: targetUrl,
+      chunkSize: tuning.rangeChunkBytes || DIRECT_STREAM_CHUNK_BYTES,
+      concurrency: tuning.multiPartEnabled ? (tuning.rangeWorkers || 4) : 1,
+    };
     try {
-      startAck = await browser.tabs.sendMessage(
-        tabId,
-        {
-          type: 'START_INPAGE_RANGE_FETCH',
-          fetchJobId,
-          url: targetUrl,
-          chunkSize: DIRECT_STREAM_CHUNK_BYTES,
-        },
-        { frameId }
-      );
+      startAck = await browser.tabs.sendMessage(tabId, rangeStartMsg, { frameId });
     } catch (_) {
       // Retry without explicit frameId (top frame fallback)
-      startAck = await browser.tabs.sendMessage(tabId, {
-        type: 'START_INPAGE_RANGE_FETCH',
-        fetchJobId,
-        url: targetUrl,
-        chunkSize: DIRECT_STREAM_CHUNK_BYTES,
-      });
+      startAck = await browser.tabs.sendMessage(tabId, rangeStartMsg);
     }
 
     if (!startAck || !startAck.ok) {
@@ -4094,6 +4423,7 @@ async function handleInPageRangeChunk(msg) {
     );
 
     job.totalBytes = Number(segRes.coveredBytes) || (job.totalBytes + bytes.byteLength);
+    const mJob = recordManagedJobBytes(job.bridgeJobId, bytes.byteLength);
     if (job.watchdog) job.watchdog.touch();
     if (Number(segRes.totalSize) > 0) job.totalSize = Number(segRes.totalSize);
     else if (totalSize > 0) job.totalSize = totalSize;
@@ -4114,6 +4444,8 @@ async function handleInPageRangeChunk(msg) {
         viaInPageRange: true,
         state: 'downloading',
         percent: pct,
+        speedBps: mJob ? mJob.speedBps : 0,
+        speedText: mJob ? mJob.speedText : '',
         filename: '',
         error: '',
       });
@@ -4158,7 +4490,7 @@ async function handleInPageRangeDone(msg) {
       await setStatusBadge(job.tabId, '...', '#8B5CF6');
 
       const finResp = await fetchWithTimeout(
-        `${BRIDGE_BASE_URL}/remux/finish/${encodeURIComponent(job.bridgeJobId)}`,
+        `${getBridgeBaseUrl()}/remux/finish/${encodeURIComponent(job.bridgeJobId)}`,
         { method: 'POST' },
         BRIDGE_FINISH_TIMEOUT_MS
       );
@@ -4288,13 +4620,14 @@ async function downloadViaInPageHls(mediaInfo, jobMeta) {
   };
 
   try {
+    const tuning = getSpeedTuning();
     emitProgress('switching', 0, '', '');
     await setStatusBadge(tabId, 'SW', '#6366F1');
 
     // 1. Initialize HLS remux temp folder on Local Bridge (when Bridge + FFmpeg are online; otherwise use in-memory Blob mode!)
     if (useBridgeRemux) {
       const initResp = await fetchWithTimeout(
-        `${BRIDGE_BASE_URL}/remux/init`,
+        `${getBridgeBaseUrl()}/remux/init`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -4306,6 +4639,7 @@ async function downloadViaInPageHls(mediaInfo, jobMeta) {
             isFmp4: false,
             isDirectSingle: false,
             totalSegments: 0,
+            subfolder: tuning.subfolder || undefined,
           }),
         },
         5000
@@ -4319,7 +4653,7 @@ async function downloadViaInPageHls(mediaInfo, jobMeta) {
 
     const effectiveJobId = bridgeJobId || hlsJobId;
     if (jobMeta.lockKey) setActiveJobLock(jobMeta.lockKey, effectiveJobId);
-    upsertManagedJob(effectiveJobId, {
+    migrateManagedJobId(hlsJobId, effectiveJobId, {
       localJobId: hlsJobId,
       title,
       targetUrl: m3u8Url,
@@ -4333,6 +4667,10 @@ async function downloadViaInPageHls(mediaInfo, jobMeta) {
     });
 
     const baseTrace = Array.isArray(jobMeta.cascadeTrace) ? [...jobMeta.cascadeTrace] : [];
+    const MAX_T1_BRIDGE_UPLOADS = 12;
+    const activeBridgeUploads = new Set();
+    const bridgeUploadWaiters = [];
+    let bridgeUploadError = null;
     const jobState = {
       hlsJobId,
       bridgeJobId,
@@ -4357,6 +4695,42 @@ async function downloadViaInPageHls(mediaInfo, jobMeta) {
       lastPct: -1,
       watchdog: null,
       cascadeTrace: baseTrace,
+      enqueueBridgeUpload: async (segIndex, isInitSeg, segBytes) => {
+        while (activeBridgeUploads.size >= MAX_T1_BRIDGE_UPLOADS) {
+          if (bridgeUploadError) throw bridgeUploadError;
+          if (jobState.cancelled || controller.signal.aborted) {
+            throw new Error('Đã hủy tải xuống');
+          }
+          await new Promise((r) => bridgeUploadWaiters.push(r));
+        }
+        if (bridgeUploadError) throw bridgeUploadError;
+        if (jobState.cancelled || controller.signal.aborted) {
+          throw new Error('Đã hủy tải xuống');
+        }
+        const uploadPromise = postBinaryToBridgeRemux(
+          bridgeJobId,
+          segBytes,
+          { index: segIndex, isInit: isInitSeg },
+          controller.signal
+        )
+          .catch((err) => {
+            if (!bridgeUploadError) bridgeUploadError = err;
+          })
+          .finally(() => {
+            activeBridgeUploads.delete(uploadPromise);
+            if (jobState.watchdog) jobState.watchdog.touch();
+            while (activeBridgeUploads.size < MAX_T1_BRIDGE_UPLOADS && bridgeUploadWaiters.length > 0) {
+              bridgeUploadWaiters.shift()();
+            }
+          });
+        activeBridgeUploads.add(uploadPromise);
+      },
+      drainBridgeUploads: async () => {
+        while (activeBridgeUploads.size > 0) {
+          await Promise.allSettled(Array.from(activeBridgeUploads));
+        }
+        if (bridgeUploadError) throw bridgeUploadError;
+      },
       // Auto-cascade context: if Tier-1 In-Page HLS fails for any non-aborted reason, immediately cascade to Tier-2!
       cascadeContext: jobMeta.skipTier2Cascade ? null : {
         mediaInfo: { ...mediaInfo, isHls: true },
@@ -4407,22 +4781,18 @@ async function downloadViaInPageHls(mediaInfo, jobMeta) {
 
     // 2. Dispatch START_INPAGE_HLS_FETCH to exact frameId where stream was captured
     let startAck = null;
+    const hlsStartPayload = {
+      type: 'START_INPAGE_HLS_FETCH',
+      hlsJobId,
+      m3u8Url,
+      startConcurrency: tuning.t1Start,
+      maxConcurrency: tuning.t1Max,
+      slidingWindow: tuning.t1Window,
+    };
     try {
-      startAck = await browser.tabs.sendMessage(
-        tabId,
-        {
-          type: 'START_INPAGE_HLS_FETCH',
-          hlsJobId,
-          m3u8Url,
-        },
-        { frameId }
-      );
+      startAck = await browser.tabs.sendMessage(tabId, hlsStartPayload, { frameId });
     } catch (_) {
-      startAck = await browser.tabs.sendMessage(tabId, {
-        type: 'START_INPAGE_HLS_FETCH',
-        hlsJobId,
-        m3u8Url,
-      });
+      startAck = await browser.tabs.sendMessage(tabId, hlsStartPayload);
     }
 
     if (startAck && startAck.swInfo) {
@@ -4513,9 +4883,7 @@ function handleInPageHlsProgress(msg) {
   if (!job || job.cancelled) return { ok: false };
   if (job.watchdog) job.watchdog.touch();
   const effectiveId = job.bridgeJobId || job.hlsJobId;
-  if (typeof msg.bytesDelta === 'number' && msg.bytesDelta > 0) {
-    recordManagedJobBytes(effectiveId, msg.bytesDelta);
-  }
+  // Speed bytes are counted authoritatively once per received segment in handleInPageHlsSegment (avoids double-counting!)
   if (msg.state === 'rescuing') {
     const rescueCount = Math.max(0, Number(msg.rescueCount) || 0);
     const statusText = msg.statusText || (rescueCount > 0 ? `Cứu ${rescueCount} mảnh...` : 'Đang cứu mảnh...');
@@ -4557,12 +4925,16 @@ async function handleInPageHlsSegment(msg) {
     if (totalSegments > 0) job.totalSegments = totalSegments;
 
     if (job.useBridgeRemux) {
-      await postBinaryToBridgeRemux(
-        job.bridgeJobId,
-        bytes,
-        { index, isInit },
-        job.controller.signal
-      );
+      if (typeof job.enqueueBridgeUpload === 'function') {
+        await job.enqueueBridgeUpload(index, isInit, bytes);
+      } else {
+        await postBinaryToBridgeRemux(
+          job.bridgeJobId,
+          bytes,
+          { index, isInit },
+          job.controller.signal
+        );
+      }
     } else if (isInit) {
       job.inMemoryInitChunk = bytes;
     } else {
@@ -4644,9 +5016,16 @@ async function handleInPageHlsDone(msg) {
       await setStatusBadge(job.tabId, '...', '#8B5CF6');
 
       let finalFilename = '';
+      let finalFilePath = '';
+      let finalDownloadsDir = '';
+      let finalFileSize = 0;
+      let finalDownloadId = null;
       if (job.useBridgeRemux) {
+        if (typeof job.drainBridgeUploads === 'function') {
+          await job.drainBridgeUploads();
+        }
         const finResp = await fetchWithTimeout(
-          `${BRIDGE_BASE_URL}/remux/finish/${encodeURIComponent(job.bridgeJobId)}`,
+          `${getBridgeBaseUrl()}/remux/finish/${encodeURIComponent(job.bridgeJobId)}`,
           { method: 'POST' },
           BRIDGE_FINISH_TIMEOUT_MS
         );
@@ -4655,6 +5034,9 @@ async function handleInPageHlsDone(msg) {
           throw new Error((finData && finData.error) || 'FFmpeg ghép các phân đoạn .ts thành MP4 thất bại.');
         }
         finalFilename = finData.filename || '';
+        finalFilePath = finData.filePath || finData.path || '';
+        finalDownloadsDir = finData.downloadsDir || '';
+        finalFileSize = finData.fileSize || finData.bytes || 0;
       } else {
         // In-memory Blob merge when Bridge is offline -> still succeeds via Page Service Worker!
         const parts = [];
@@ -4672,6 +5054,7 @@ async function handleInPageHlsDone(msg) {
         const outExt = isFmp4 ? 'mp4' : 'ts';
         const outMime = isFmp4 ? 'video/mp4' : 'video/mp2t';
         const mergedBlob = new Blob(parts, { type: outMime });
+        finalFileSize = mergedBlob.size || 0;
         finalFilename = buildCleanFilename({
           pageUrl: job.pageUrl,
           pageTitle: job.pageTitle,
@@ -4686,6 +5069,9 @@ async function handleInPageHlsDone(msg) {
         if (!dlRes || !dlRes.ok) {
           throw new Error((dlRes && dlRes.error) || 'Lưu tệp HLS thất bại.');
         }
+        if (typeof dlRes.downloadId === 'number') {
+          finalDownloadId = dlRes.downloadId;
+        }
       }
 
       broadcastBridgeProgress(job.tabId, {
@@ -4699,11 +5085,15 @@ async function handleInPageHlsDone(msg) {
         state: 'done',
         percent: 100,
         filename: finalFilename,
+        filePath: finalFilePath,
+        downloadsDir: finalDownloadsDir,
+        downloadId: finalDownloadId,
+        fileSize: finalFileSize,
         error: '',
       });
       await setStatusBadge(job.tabId, '✓', '#10B981');
       setTimeout(() => restoreTabBadge(job.tabId), 3000);
-      return { ok: true, filename: finalFilename };
+      return { ok: true, filename: finalFilename, filePath: finalFilePath, downloadsDir: finalDownloadsDir, downloadId: finalDownloadId, fileSize: finalFileSize };
     } catch (err) {
       if (job.bridgeJobId) await cancelBridgeRemuxJob(job.bridgeJobId);
       const errMsg = (err && err.message) || 'FFmpeg ghép HLS thất bại';
@@ -4813,7 +5203,7 @@ async function cancelBridgeRemuxJob(bridgeJobId) {
   if (!bridgeJobId) return;
   try {
     await fetchWithTimeout(
-      `${BRIDGE_BASE_URL}/remux/cancel/${encodeURIComponent(bridgeJobId)}`,
+      `${getBridgeBaseUrl()}/remux/cancel/${encodeURIComponent(bridgeJobId)}`,
       { method: 'POST' },
       2500
     );
@@ -4975,20 +5365,26 @@ async function downloadViaBrowserToBridge(mediaInfo, jobMeta) {
       const isFmp4 = Boolean(initMapUrl) || segments.some((s) => /\.(?:m4s|mp4)(?:$|\?)/i.test(s.url));
 
       // 1. Initialize streaming temp folder on Local Bridge
-      const initResp = await fetch(`${BRIDGE_BASE_URL}/remux/init`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          title,
-          url: targetUrl,
-          tier: 'T2 BG',
-          ext: 'mp4',
-          isFmp4,
-          isDirectSingle: false,
-          totalSegments: segments.length,
-        }),
-        signal,
-      });
+      const tuning = getSpeedTuning();
+      const initResp = await fetchWithTimeout(
+        `${getBridgeBaseUrl()}/remux/init`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            title,
+            url: targetUrl,
+            tier: 'T2 BG',
+            ext: 'mp4',
+            isFmp4,
+            isDirectSingle: false,
+            totalSegments: segments.length,
+            subfolder: tuning.subfolder || undefined,
+          }),
+        },
+        5000,
+        signal
+      );
       const initData = await initResp.json().catch(() => ({}));
       if (!initResp.ok || !initData.ok || !initData.jobId) {
         throw new Error((initData && initData.error) || 'Không thể khởi tạo /remux/init trên Bridge.');
@@ -4997,7 +5393,7 @@ async function downloadViaBrowserToBridge(mediaInfo, jobMeta) {
       activeEntry.bridgeJobId = bridgeJobId;
       activeBrowserRemuxJobs.set(bridgeJobId, activeEntry);
       if (jobMeta.lockKey) setActiveJobLock(jobMeta.lockKey, bridgeJobId);
-      upsertManagedJob(bridgeJobId, {
+      migrateManagedJobId(localJobId, bridgeJobId, {
         localJobId,
         title,
         targetUrl,
@@ -5031,19 +5427,55 @@ async function downloadViaBrowserToBridge(mediaInfo, jobMeta) {
         await postBinaryToBridgeRemux(bridgeJobId, initBytes, { index: 0, isInit: true }, signal);
       }
 
-      // 3. Adaptive Concurrency (Start 4 -> scale up 6 when smooth / shrink 2 + 300ms spacing on 429/503/timeout)
-      //    + Idle Timeout 25s + Failed-Segment Rescue Pass (2s -> 4s -> 6s)!
+      // 3. Adaptive Concurrency (Balanced: 4 -> 8 -> 10+; Turbo: 8 -> 16; graceful half-step on throttle)
+      //    + Decoupled Bounded Upload Pipeline + Idle Timeout 25s + Failed-Segment Rescue Pass!
       const keyCache = new Map();
+      const t2StartConc = Math.min(segments.length, Math.max(BROWSER_HLS_MIN_CONCURRENCY, tuning.t2Start || BROWSER_HLS_START_CONCURRENCY));
+      const t2MaxConc = Math.min(segments.length, Math.max(t2StartConc, tuning.t2Max || BROWSER_HLS_MAX_CONCURRENCY));
       let nextIdx = 0;
       let completedCount = 0;
       let lastReportedPct = -1;
-      let currentConcurrency = Math.min(BROWSER_HLS_START_CONCURRENCY, segments.length);
+      let currentConcurrency = t2StartConc;
       let currentSpacingMs = 0;
       let consecutiveClean = 0;
       let earlyAuthFails = 0;
       let fastFailErr = null;
       const concurrencyHistory = [currentConcurrency];
       const failedItems = [];
+
+      // Decoupled Upload Pipeline: allows fetch workers to immediately start next segment while Bridge writes to disk
+      const MAX_UPLOAD_INFLIGHT = 6;
+      const activeUploads = new Set();
+      const uploadSlotWaiters = [];
+      let uploadFatalErr = null;
+      const waitForUploadSlot = async () => {
+        while (activeUploads.size >= MAX_UPLOAD_INFLIGHT) {
+          if (uploadFatalErr) throw uploadFatalErr;
+          if (signal.aborted) throw new Error('Đã hủy tải xuống');
+          await new Promise((r) => uploadSlotWaiters.push(r));
+        }
+        if (uploadFatalErr) throw uploadFatalErr;
+      };
+      const enqueueSegmentUpload = async (segIndex, bytes) => {
+        await waitForUploadSlot();
+        const p = postBinaryToBridgeRemux(bridgeJobId, bytes, { index: segIndex, isInit: false }, signal)
+          .catch((err) => {
+            if (!uploadFatalErr) uploadFatalErr = err;
+          })
+          .finally(() => {
+            activeUploads.delete(p);
+            while (activeUploads.size < MAX_UPLOAD_INFLIGHT && uploadSlotWaiters.length > 0) {
+              uploadSlotWaiters.shift()();
+            }
+          });
+        activeUploads.add(p);
+      };
+      const drainSegmentUploads = async () => {
+        while (activeUploads.size > 0) {
+          await Promise.allSettled(Array.from(activeUploads));
+        }
+        if (uploadFatalErr) throw uploadFatalErr;
+      };
 
       const getAesKey = async (keyUri) => {
         if (keyCache.has(keyUri)) return keyCache.get(keyUri);
@@ -5052,10 +5484,13 @@ async function downloadViaBrowserToBridge(mediaInfo, jobMeta) {
           return await crypto.subtle.importKey('raw', kBuf, { name: 'AES-CBC' }, false, ['decrypt']);
         })();
         keyCache.set(keyUri, p);
+        p.catch(() => {
+          if (keyCache.get(keyUri) === p) keyCache.delete(keyUri);
+        });
         return p;
       };
 
-      const fetchDecryptAndUploadSegment = async (seg, segIndex, maxRetries, backoffList) => {
+      const fetchDecryptAndUploadSegment = async (seg, segIndex, maxRetries, backoffList, syncUpload = false) => {
         let lastErr;
         for (let attempt = 0; attempt <= maxRetries; attempt++) {
           if (signal.aborted) throw new Error('Đã hủy tải xuống');
@@ -5092,7 +5527,11 @@ async function downloadViaBrowserToBridge(mediaInfo, jobMeta) {
               rawBuf = null;
             }
 
-            await postBinaryToBridgeRemux(bridgeJobId, outBytes, { index: segIndex, isInit: false }, signal);
+            if (syncUpload) {
+              await postBinaryToBridgeRemux(bridgeJobId, outBytes, { index: segIndex, isInit: false }, signal);
+            } else {
+              await enqueueSegmentUpload(segIndex, outBytes);
+            }
             outBytes = null;
             watchdog.touch();
             return;
@@ -5123,7 +5562,10 @@ async function downloadViaBrowserToBridge(mediaInfo, jobMeta) {
             /NetworkError|Failed to fetch|timeout|đứng im/i.test((err && err.message) || '')
         );
         if (shouldShrink && currentConcurrency > BROWSER_HLS_MIN_CONCURRENCY) {
-          currentConcurrency = Math.max(BROWSER_HLS_MIN_CONCURRENCY, Math.min(currentConcurrency - 2, BROWSER_HLS_MIN_CONCURRENCY));
+          currentConcurrency =
+            status === 429
+              ? BROWSER_HLS_MIN_CONCURRENCY
+              : Math.max(BROWSER_HLS_MIN_CONCURRENCY, Math.floor(currentConcurrency / 2));
           currentSpacingMs = degradedSpacingMs;
           concurrencyHistory.push(currentConcurrency);
         }
@@ -5131,9 +5573,9 @@ async function downloadViaBrowserToBridge(mediaInfo, jobMeta) {
 
       const onCdnSuccess = () => {
         consecutiveClean++;
-        const cap = Math.min(BROWSER_HLS_MAX_CONCURRENCY, segments.length);
-        if (consecutiveClean >= 8 && currentConcurrency < cap) {
-          currentConcurrency = Math.min(cap, currentConcurrency + 2);
+        if (consecutiveClean >= 4 && currentConcurrency < t2MaxConc) {
+          const step = currentConcurrency < 8 ? 2 : 4;
+          currentConcurrency = Math.min(t2MaxConc, currentConcurrency + step);
           currentSpacingMs = 0;
           consecutiveClean = 0;
           concurrencyHistory.push(currentConcurrency);
@@ -5285,7 +5727,7 @@ async function downloadViaBrowserToBridge(mediaInfo, jobMeta) {
             if (waitMs > 0) await new Promise((r) => setTimeout(r, waitMs));
             if (signal.aborted) throw new Error('Đã hủy tải xuống');
             try {
-              await fetchDecryptAndUploadSegment(item.seg, item.index, 0, []);
+              await fetchDecryptAndUploadSegment(item.seg, item.index, 0, [], true);
               completedCount++;
               rescuedCount++;
               rescued = true;
@@ -5302,6 +5744,9 @@ async function downloadViaBrowserToBridge(mediaInfo, jobMeta) {
         }
       }
 
+      // Ensure all pipelined uploads have flushed cleanly to Bridge before FFmpeg remux!
+      await drainSegmentUploads();
+
       if (stillFailed.length > 0) {
         throw new Error(`Thiếu ${stillFailed.length}/${segments.length} mảnh sau vòng cứu hộ (${stillFailed[0].lastErr})`);
       }
@@ -5312,7 +5757,7 @@ async function downloadViaBrowserToBridge(mediaInfo, jobMeta) {
       await setStatusBadge(tabId, '...', '#8B5CF6');
 
       const finResp = await fetchWithTimeout(
-        `${BRIDGE_BASE_URL}/remux/finish/${encodeURIComponent(bridgeJobId)}`,
+        `${getBridgeBaseUrl()}/remux/finish/${encodeURIComponent(bridgeJobId)}`,
         { method: 'POST' },
         BRIDGE_FINISH_TIMEOUT_MS,
         signal
@@ -5322,7 +5767,7 @@ async function downloadViaBrowserToBridge(mediaInfo, jobMeta) {
         throw new Error((finData && finData.error) || 'FFmpeg ghép video thất bại.');
       }
 
-      emitProgress('done', 100, finData.filename || '', '', {
+      emitProgress('done', 100, finData.filename || '', '', false, {
         filePath: finData.filePath || finData.path || '',
         downloadsDir: finData.downloadsDir || '',
         fileSize: finData.fileSize || finData.bytes || 0,
@@ -5341,7 +5786,8 @@ async function downloadViaBrowserToBridge(mediaInfo, jobMeta) {
         concurrencyHistory,
       };
     } else {
-      // --- Single-File Direct MP4/WebM Pipeline: stream response.body.getReader() in 2MB chunks -> Bridge ---
+      // --- Single-File Direct MP4/WebM Pipeline: IDM-Style Multi-Part Parallel Range OR Pipelined Streaming -> Bridge ---
+      const tuning = getSpeedTuning();
       const outExt = resolveExtension({
         ext: mediaInfo.ext,
         mimeType: respCt || mediaInfo.mimeType,
@@ -5351,22 +5797,38 @@ async function downloadViaBrowserToBridge(mediaInfo, jobMeta) {
       });
 
       const totalBytes = parseInt(initialResp.headers.get('content-length') || '0', 10) || 0;
+      const acceptRangesHdr = (initialResp.headers.get('accept-ranges') || '').toLowerCase();
+      const canUseMultiPart = Boolean(
+        tuning.multiPartEnabled &&
+          tuning.multiPartConnections > 1 &&
+          totalBytes >= MULTIPART_MIN_BYTES &&
+          acceptRangesHdr.includes('bytes')
+      );
       if (jobMeta.requireBinaryMedia) {
         assertValidBinaryMediaContentType(respCt, 'video');
       }
 
-      const initResp = await fetch(`${BRIDGE_BASE_URL}/remux/init`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          title,
-          ext: outExt,
-          isFmp4: false,
-          isDirectSingle: true,
-          totalSegments: 0,
-        }),
-        signal,
-      });
+      const initResp = await fetchWithTimeout(
+        `${getBridgeBaseUrl()}/remux/init`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            title,
+            url: targetUrl,
+            tier: canUseMultiPart ? `T2 x${tuning.multiPartConnections}` : 'T2 BG',
+            ext: outExt,
+            isFmp4: false,
+            isDirectSingle: true,
+            isOffsetMode: canUseMultiPart,
+            totalSize: totalBytes,
+            totalSegments: 0,
+            subfolder: tuning.subfolder || undefined,
+          }),
+        },
+        5000,
+        signal
+      );
       const initData = await initResp.json().catch(() => ({}));
       if (!initResp.ok || !initData.ok || !initData.jobId) {
         throw new Error((initData && initData.error) || 'Không thể khởi tạo /remux/init trên Bridge.');
@@ -5374,86 +5836,241 @@ async function downloadViaBrowserToBridge(mediaInfo, jobMeta) {
       bridgeJobId = initData.jobId;
       activeEntry.bridgeJobId = bridgeJobId;
       activeBrowserRemuxJobs.set(bridgeJobId, activeEntry);
+      if (jobMeta.lockKey) setActiveJobLock(jobMeta.lockKey, bridgeJobId);
+      migrateManagedJobId(localJobId, bridgeJobId, {
+        localJobId,
+        title,
+        targetUrl,
+        tabId,
+        frameId: jobFrameId,
+        tier: canUseMultiPart ? `T2 x${tuning.multiPartConnections}` : 'T2 BG',
+        state: 'downloading',
+        percent: 0,
+        retryPayload: jobMeta.retryPayload || null,
+        lockKey: jobMeta.lockKey || '',
+      });
 
       emitProgress('downloading', 0);
       await setStatusBadge(tabId, '0%', '#0EA5E9');
 
-      let receivedBytes = 0;
-      let chunkIdx = 0;
-      let lastPct = -1;
-      let validatedFirstBinary = !jobMeta.requireBinaryMedia;
-
-      if (initialResp.body && typeof initialResp.body.getReader === 'function') {
-        const reader = initialResp.body.getReader();
-        let pendingChunks = [];
-        let pendingSize = 0;
-
-        const flushPending = async () => {
-          if (pendingSize === 0) return;
-          const merged = new Uint8Array(pendingSize);
-          let offset = 0;
-          for (const c of pendingChunks) {
-            merged.set(c, offset);
-            offset += c.byteLength;
+      let multiPartDone = false;
+      if (canUseMultiPart) {
+        try {
+          if (initialResp.body && typeof initialResp.body.cancel === 'function') {
+            try { await initialResp.body.cancel(); } catch (_) {}
           }
-          pendingChunks = [];
-          pendingSize = 0;
-          if (!validatedFirstBinary) {
-            assertValidBinaryMediaBytes(merged, 'video');
-            validatedFirstBinary = true;
+          const sliceSize = MULTIPART_CHUNK_BYTES;
+          const slices = [];
+          for (let start = 0; start < totalBytes; start += sliceSize) {
+            slices.push({ start, end: Math.min(totalBytes - 1, start + sliceSize - 1) });
           }
-          await postBinaryToBridgeRemux(bridgeJobId, merged, { index: chunkIdx++, isInit: false }, signal);
-        };
 
-        while (true) {
-          if (signal.aborted) {
-            try { await reader.cancel(); } catch (_) {}
-            throw new Error('Đã hủy tải xuống');
-          }
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (value && value.byteLength > 0) {
-            pendingChunks.push(value);
-            pendingSize += value.byteLength;
-            receivedBytes += value.byteLength;
-            watchdog.touch();
+          // Probe first slice to confirm real HTTP 206 Partial Content support before fanning out
+          const firstSlice = slices[0];
+          const probeResp = await fetchInFirefoxWithCapturedHeaders(targetUrl, mergedHeaders, tabId, signal, {
+            frameId: jobFrameId,
+            jobId: localJobId,
+            idleTimeoutMs,
+            range: `bytes=${firstSlice.start}-${firstSlice.end}`,
+          });
+          if (probeResp.status === 206) {
+            const firstBuf = new Uint8Array(
+              await readResponseWithIdleTimeout(probeResp, 'arrayBuffer', signal, {
+                idleTimeoutMs,
+                onProgressBytes: (d) => {
+                  watchdog.touch();
+                  recordManagedJobBytes(bridgeJobId, d);
+                },
+              })
+            );
+            if (jobMeta.requireBinaryMedia) {
+              assertValidBinaryMediaBytes(firstBuf, 'video');
+            }
+            await postBinaryToBridgeRemux(bridgeJobId, firstBuf, { offset: 0, totalSize: totalBytes }, signal);
 
-            if (!validatedFirstBinary && pendingSize >= 128) {
-              const preview = new Uint8Array(pendingSize);
-              let pOff = 0;
-              for (const c of pendingChunks) {
-                preview.set(c, pOff);
-                pOff += c.byteLength;
+            let receivedMp = firstBuf.byteLength;
+            let lastMpPct = Math.min(99, Math.round((receivedMp / totalBytes) * 100));
+            emitProgress('downloading', lastMpPct);
+            await setStatusBadge(tabId, `${lastMpPct}%`, '#0EA5E9');
+
+            let nextSliceIdx = 1;
+            let mpErr = null;
+            const workerCount = Math.min(tuning.multiPartConnections, Math.max(1, slices.length - 1));
+            const mpWorkers = Array.from({ length: workerCount }, async () => {
+              while (!mpErr) {
+                const sIdx = nextSliceIdx++;
+                if (sIdx >= slices.length) break;
+                const sl = slices[sIdx];
+                let sliceOk = false;
+                let lastSErr = null;
+                for (let attempt = 0; attempt <= 2; attempt++) {
+                  if (signal.aborted || mpErr) return;
+                  try {
+                    const partResp = await fetchInFirefoxWithCapturedHeaders(targetUrl, mergedHeaders, tabId, signal, {
+                      frameId: jobFrameId,
+                      jobId: localJobId,
+                      idleTimeoutMs,
+                      range: `bytes=${sl.start}-${sl.end}`,
+                    });
+                    if (partResp.status !== 206 && partResp.status !== 200) {
+                      throw new Error(`HTTP ${partResp.status} range ${sl.start}-${sl.end}`);
+                    }
+                    const partBuf = new Uint8Array(
+                      await readResponseWithIdleTimeout(partResp, 'arrayBuffer', signal, {
+                        idleTimeoutMs,
+                        onProgressBytes: (d) => {
+                          watchdog.touch();
+                          recordManagedJobBytes(bridgeJobId, d);
+                        },
+                      })
+                    );
+                    await postBinaryToBridgeRemux(bridgeJobId, partBuf, { offset: sl.start, totalSize: totalBytes }, signal);
+                    receivedMp += partBuf.byteLength;
+                    watchdog.touch();
+                    const pct = Math.min(99, Math.round((receivedMp / totalBytes) * 100));
+                    if (pct !== lastMpPct) {
+                      lastMpPct = pct;
+                      emitProgress('downloading', pct);
+                      await setStatusBadge(tabId, `${pct}%`, '#0EA5E9');
+                    }
+                    sliceOk = true;
+                    break;
+                  } catch (e) {
+                    lastSErr = e;
+                    if (attempt < 2) await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
+                  }
+                }
+                if (!sliceOk) {
+                  if (!mpErr) mpErr = lastSErr || new Error(`Lỗi tải đoạn ${sl.start}-${sl.end}`);
+                  return;
+                }
               }
-              assertValidBinaryMediaBytes(preview, 'video');
+            });
+            await Promise.all(mpWorkers);
+            if (mpErr) throw mpErr;
+            multiPartDone = true;
+          } else {
+            // Server ignored Range header and returned 200 OK -> stream this response directly!
+            const fallbackBuf = new Uint8Array(await readResponseWithIdleTimeout(probeResp, 'arrayBuffer', signal, {
+              idleTimeoutMs,
+              onProgressBytes: (d) => {
+                watchdog.touch();
+                recordManagedJobBytes(bridgeJobId, d);
+              },
+            }));
+            if (jobMeta.requireBinaryMedia) assertValidBinaryMediaBytes(fallbackBuf, 'video');
+            await postBinaryToBridgeRemux(bridgeJobId, fallbackBuf, { offset: 0, totalSize: fallbackBuf.byteLength }, signal);
+            multiPartDone = true;
+          }
+        } catch (mpFailErr) {
+          if (signal.aborted) throw mpFailErr;
+          throw mpFailErr;
+        }
+      }
+
+      if (!multiPartDone) {
+        let receivedBytes = 0;
+        let chunkIdx = 0;
+        let lastPct = -1;
+        let validatedFirstBinary = !jobMeta.requireBinaryMedia;
+
+        if (initialResp.body && typeof initialResp.body.getReader === 'function') {
+          const reader = initialResp.body.getReader();
+          let pendingChunks = [];
+          let pendingSize = 0;
+          let uploadChain = Promise.resolve();
+          let uploadErr = null;
+          let inFlightUploads = 0;
+
+          const enqueueFlush = async () => {
+            if (pendingSize === 0) return;
+            const merged = new Uint8Array(pendingSize);
+            let offset = 0;
+            for (const c of pendingChunks) {
+              merged.set(c, offset);
+              offset += c.byteLength;
+            }
+            pendingChunks = [];
+            pendingSize = 0;
+            if (!validatedFirstBinary) {
+              assertValidBinaryMediaBytes(merged, 'video');
               validatedFirstBinary = true;
             }
-
-            if (pendingSize >= DIRECT_STREAM_CHUNK_BYTES) {
-              await flushPending();
-              watchdog.touch();
+            const thisIdx = chunkIdx++;
+            // Pipeline up to 2 chunks in-flight so reader.read() never stalls waiting for localhost disk flush
+            if (inFlightUploads >= 2) {
+              await uploadChain;
+              if (uploadErr) throw uploadErr;
             }
+            inFlightUploads++;
+            uploadChain = uploadChain
+              .then(() => postBinaryToBridgeRemux(bridgeJobId, merged, { index: thisIdx, isInit: false }, signal))
+              .catch((e) => {
+                if (!uploadErr) uploadErr = e;
+              })
+              .finally(() => {
+                inFlightUploads--;
+              });
+          };
 
-            if (totalBytes > 0) {
-              const pct = Math.min(99, Math.round((receivedBytes / totalBytes) * 100));
-              if (pct !== lastPct) {
-                lastPct = pct;
-                emitProgress('downloading', pct);
-                await setStatusBadge(tabId, `${pct}%`, '#0EA5E9');
+          while (true) {
+            if (signal.aborted) {
+              try { await reader.cancel(); } catch (_) {}
+              throw new Error('Đã hủy tải xuống');
+            }
+            if (uploadErr) {
+              try { await reader.cancel(); } catch (_) {}
+              throw uploadErr;
+            }
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value && value.byteLength > 0) {
+              pendingChunks.push(value);
+              pendingSize += value.byteLength;
+              receivedBytes += value.byteLength;
+              watchdog.touch();
+              recordManagedJobBytes(bridgeJobId, value.byteLength);
+
+              if (!validatedFirstBinary && pendingSize >= 128) {
+                const preview = new Uint8Array(pendingSize);
+                let pOff = 0;
+                for (const c of pendingChunks) {
+                  preview.set(c, pOff);
+                  pOff += c.byteLength;
+                }
+                assertValidBinaryMediaBytes(preview, 'video');
+                validatedFirstBinary = true;
+              }
+
+              if (pendingSize >= DIRECT_STREAM_CHUNK_BYTES) {
+                await enqueueFlush();
+                watchdog.touch();
+              }
+
+              if (totalBytes > 0) {
+                const pct = Math.min(99, Math.round((receivedBytes / totalBytes) * 100));
+                if (pct !== lastPct) {
+                  lastPct = pct;
+                  emitProgress('downloading', pct);
+                  await setStatusBadge(tabId, `${pct}%`, '#0EA5E9');
+                }
               }
             }
           }
+          await enqueueFlush();
+          await uploadChain;
+          if (uploadErr) throw uploadErr;
+          if (jobMeta.requireBinaryMedia && receivedBytes === 0) {
+            throw new Error('Dữ liệu video trả về rỗng (0 bytes)');
+          }
+        } else {
+          const fullBytes = new Uint8Array(await initialResp.arrayBuffer());
+          if (jobMeta.requireBinaryMedia) {
+            assertValidBinaryMediaBytes(fullBytes, 'video');
+          }
+          recordManagedJobBytes(bridgeJobId, fullBytes.byteLength);
+          await postBinaryToBridgeRemux(bridgeJobId, fullBytes, { index: 0, isInit: false }, signal);
         }
-        await flushPending();
-        if (jobMeta.requireBinaryMedia && receivedBytes === 0) {
-          throw new Error('Dữ liệu video trả về rỗng (0 bytes)');
-        }
-      } else {
-        const fullBytes = new Uint8Array(await initialResp.arrayBuffer());
-        if (jobMeta.requireBinaryMedia) {
-          assertValidBinaryMediaBytes(fullBytes, 'video');
-        }
-        await postBinaryToBridgeRemux(bridgeJobId, fullBytes, { index: 0, isInit: false }, signal);
       }
 
       watchdog.pause();
@@ -5461,7 +6078,7 @@ async function downloadViaBrowserToBridge(mediaInfo, jobMeta) {
       await setStatusBadge(tabId, '...', '#8B5CF6');
 
       const finResp = await fetchWithTimeout(
-        `${BRIDGE_BASE_URL}/remux/finish/${encodeURIComponent(bridgeJobId)}`,
+        `${getBridgeBaseUrl()}/remux/finish/${encodeURIComponent(bridgeJobId)}`,
         { method: 'POST' },
         BRIDGE_FINISH_TIMEOUT_MS,
         signal
@@ -5471,7 +6088,7 @@ async function downloadViaBrowserToBridge(mediaInfo, jobMeta) {
         throw new Error((finData && finData.error) || 'Lưu tệp video thất bại.');
       }
 
-      emitProgress('done', 100, finData.filename || '', '', {
+      emitProgress('done', 100, finData.filename || '', '', false, {
         filePath: finData.filePath || finData.path || '',
         downloadsDir: finData.downloadsDir || '',
         fileSize: finData.fileSize || finData.bytes || 0,
@@ -6091,10 +6708,12 @@ async function handleBridgeDownload(msg, sender) {
     };
   }
 
-  // 3. Tier 3: Dispatch download job to Local Companion Bridge (yt-dlp with exact captured headers)
+  // 3. Tier 3: Dispatch download job to Local Companion Bridge (yt-dlp with exact captured headers + speed tuning)
   try {
+    const tuning = getSpeedTuning();
+    const effectiveQuality = msg.quality || appSettings.defaultQuality || 'best';
     const resp = await fetchWithTimeout(
-      `${BRIDGE_BASE_URL}/download`,
+      `${getBridgeBaseUrl()}/download`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -6103,8 +6722,13 @@ async function handleBridgeDownload(msg, sender) {
           pageUrl: pageUrl || undefined,
           canonicalUrl: canonicalUrl || undefined,
           title: cleanTitle || undefined,
-          quality: msg.quality || 'best',
+          quality: effectiveQuality,
           referer: effectiveReferer || undefined,
+          concurrentFragments: tuning.ytDlpFragments,
+          httpChunkSize: tuning.httpChunkSize || undefined,
+          rateLimit: tuning.rateLimit || undefined,
+          useAria2c: tuning.useAria2c || undefined,
+          subfolder: tuning.subfolder || undefined,
           headers: {
             referer: effectiveReferer || '',
             origin: effectiveOrigin || '',
@@ -6266,8 +6890,10 @@ async function handleTikTokBridgeDownload(msg, sender) {
       return { ok: true, deduplicated: true, duplicate: true, viaBridge: true, jobId: inFlight.jobId, targetUrl: ttDedupUrl };
     }
   }
-  const { cookieHeader, cookieList } = await collectTikTokCookies(cookieStoreId);
-  const health = await checkBridgeHealth();
+  const [{ cookieHeader, cookieList }, health] = await Promise.all([
+    collectTikTokCookies(cookieStoreId),
+    checkBridgeHealth(),
+  ]);
 
   if (!health.online) {
     const offlineReason = health.reason ? ` (${health.reason})` : '';
@@ -6335,8 +6961,9 @@ async function handleTikTokBridgeDownload(msg, sender) {
   // Priority 1: Local Bridge yt-dlp with Netscape cookies.txt + matching browser User-Agent for No-Watermark original quality!
   if (tiktokPostUrl && health.hasYtDlp) {
     try {
+      const tuning = getSpeedTuning();
       const resp = await fetchWithTimeout(
-        `${BRIDGE_BASE_URL}/download`,
+        `${getBridgeBaseUrl()}/download`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -6345,6 +6972,10 @@ async function handleTikTokBridgeDownload(msg, sender) {
             title: cleanTitle,
             quality: msg.quality || 'best',
             referer: 'https://www.tiktok.com/',
+            concurrentFragments: tuning.ytDlpFragments,
+            httpChunkSize: tuning.httpChunkSize || undefined,
+            rateLimit: tuning.rateLimit || undefined,
+            subfolder: tuning.subfolder || undefined,
             headers: {
               referer: 'https://www.tiktok.com/',
               origin: 'https://www.tiktok.com',
@@ -6370,6 +7001,18 @@ async function handleTikTokBridgeDownload(msg, sender) {
         tier: 'T3 yt-dlp',
         state: 'downloading',
         percent: 0,
+        retryPayload: {
+          type: 'DOWNLOAD_TIKTOK_BRIDGE',
+          tiktokPostUrl,
+          fallbackMp4Url,
+          pageUrl,
+          pageTitle: rawTitle,
+          userAgent: effectiveUserAgent,
+          cookieStoreId,
+          tabId,
+          quality: msg.quality || 'best',
+          allowDuplicate: true,
+        },
       });
 
       await setStatusBadge(tabId, '0%', '#0EA5E9');
@@ -6542,11 +7185,12 @@ async function downloadFacebookDualTrackToBridge(fbFallback, jobMeta = {}) {
   };
 
   try {
+    const tuning = getSpeedTuning();
     emitProgress('switching', 0);
     await setStatusBadge(tabId, 'FB', '#2563EB');
 
     const initResp = await fetchWithTimeout(
-      `${BRIDGE_BASE_URL}/remux/init`,
+      `${getBridgeBaseUrl()}/remux/init`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -6556,6 +7200,7 @@ async function downloadFacebookDualTrackToBridge(fbFallback, jobMeta = {}) {
           tier: 'T2 BG',
           ext: 'mp4',
           isMseCapture: true,
+          subfolder: tuning.subfolder || undefined,
         }),
       },
       5000,
@@ -6569,7 +7214,7 @@ async function downloadFacebookDualTrackToBridge(fbFallback, jobMeta = {}) {
     activeEntry.bridgeJobId = bridgeJobId;
     activeBrowserRemuxJobs.set(bridgeJobId, activeEntry);
 
-    upsertManagedJob(bridgeJobId, {
+    migrateManagedJobId(localJobId, bridgeJobId, {
       localJobId,
       title,
       targetUrl: videoUrl,
@@ -6580,7 +7225,18 @@ async function downloadFacebookDualTrackToBridge(fbFallback, jobMeta = {}) {
       percent: 0,
     });
 
-    const uploadTrack = async (trackUrl, trackName, pctStart, pctSpan) => {
+    const trackProgress = { video: 0, audio: 0 };
+    let lastReportedFbPct = -1;
+    const reportCombinedProgress = async () => {
+      const combined = Math.min(98, Math.round(2 + trackProgress.video * 74 + trackProgress.audio * 22));
+      if (combined !== lastReportedFbPct) {
+        lastReportedFbPct = combined;
+        emitProgress('downloading', combined);
+        await setStatusBadge(tabId, `${combined}%`, '#0EA5E9');
+      }
+    };
+
+    const uploadTrack = async (trackUrl, trackName) => {
       const captured = lookupCapturedHeaders(trackUrl, tabId);
       const trackHeaders = {
         ...captured,
@@ -6603,7 +7259,7 @@ async function downloadFacebookDualTrackToBridge(fbFallback, jobMeta = {}) {
 
       const postTrackChunk = async (bytes) => {
         const upResp = await fetchWithTimeout(
-          `${BRIDGE_BASE_URL}/remux/segment/${encodeURIComponent(bridgeJobId)}?track=${encodeURIComponent(trackName)}`,
+          `${getBridgeBaseUrl()}/remux/segment/${encodeURIComponent(bridgeJobId)}?track=${encodeURIComponent(trackName)}`,
           {
             method: 'POST',
             headers: { 'Content-Type': 'application/octet-stream' },
@@ -6622,6 +7278,9 @@ async function downloadFacebookDualTrackToBridge(fbFallback, jobMeta = {}) {
         const reader = resp.body.getReader();
         let pending = [];
         let pendingBytes = 0;
+        let trackUploadChain = Promise.resolve();
+        let trackUploadErr = null;
+        let trackInFlight = 0;
         const flush = async () => {
           if (pendingBytes === 0) return;
           const merged = new Uint8Array(pendingBytes);
@@ -6636,12 +7295,28 @@ async function downloadFacebookDualTrackToBridge(fbFallback, jobMeta = {}) {
             assertValidBinaryMediaBytes(merged, trackName);
             validatedBinary = true;
           }
-          await postTrackChunk(merged);
+          if (trackInFlight >= 2) {
+            await trackUploadChain;
+            if (trackUploadErr) throw trackUploadErr;
+          }
+          trackInFlight++;
+          trackUploadChain = trackUploadChain
+            .then(() => postTrackChunk(merged))
+            .catch((e) => {
+              if (!trackUploadErr) trackUploadErr = e;
+            })
+            .finally(() => {
+              trackInFlight--;
+            });
         };
         while (true) {
           if (signal.aborted) {
             try { await reader.cancel(); } catch (_) {}
             throw new Error('Đã hủy tải xuống');
+          }
+          if (trackUploadErr) {
+            try { await reader.cancel(); } catch (_) {}
+            throw trackUploadErr;
           }
           const { done, value } = await reader.read();
           if (done) break;
@@ -6666,13 +7341,14 @@ async function downloadFacebookDualTrackToBridge(fbFallback, jobMeta = {}) {
               watchdog.touch();
             }
             if (totalBytes > 0) {
-              const pct = Math.min(98, Math.round(pctStart + (receivedBytes / totalBytes) * pctSpan));
-              emitProgress('downloading', pct);
-              await setStatusBadge(tabId, `${pct}%`, '#0EA5E9');
+              trackProgress[trackName] = Math.min(1, receivedBytes / totalBytes);
+              await reportCombinedProgress();
             }
           }
         }
         await flush();
+        await trackUploadChain;
+        if (trackUploadErr) throw trackUploadErr;
         if (receivedBytes === 0) {
           throw new Error(`Dữ liệu track ${trackName} Facebook rỗng (0 bytes)`);
         }
@@ -6682,19 +7358,23 @@ async function downloadFacebookDualTrackToBridge(fbFallback, jobMeta = {}) {
         recordManagedJobBytes(bridgeJobId, buf.byteLength);
         await postTrackChunk(buf);
       }
-      emitProgress('downloading', Math.min(98, pctStart + pctSpan));
+      trackProgress[trackName] = 1;
+      await reportCombinedProgress();
     };
 
     emitProgress('downloading', 2);
-    await uploadTrack(videoUrl, 'video', 2, 73);
-    await uploadTrack(audioUrl, 'audio', 75, 22);
+    // Download Video and Audio tracks concurrently for ~1.5-2x faster Facebook muxing!
+    await Promise.all([
+      uploadTrack(videoUrl, 'video'),
+      uploadTrack(audioUrl, 'audio'),
+    ]);
 
     watchdog.pause();
     emitProgress('merging', 99);
     await setStatusBadge(tabId, '...', '#8B5CF6');
 
     const finResp = await fetchWithTimeout(
-      `${BRIDGE_BASE_URL}/remux/finish/${encodeURIComponent(bridgeJobId)}`,
+      `${getBridgeBaseUrl()}/remux/finish/${encodeURIComponent(bridgeJobId)}`,
       { method: 'POST' },
       BRIDGE_FINISH_TIMEOUT_MS,
       signal
@@ -6829,8 +7509,10 @@ async function handleFacebookBridgeDownload(msg, sender) {
       return { ok: true, deduplicated: true, duplicate: true, viaBridge: true, jobId: inFlight.jobId, targetUrl: fbDedupUrl };
     }
   }
-  const { cookieHeader, cookieList } = await collectFacebookCookies(cookieStoreId);
-  const health = await checkBridgeHealth();
+  const [{ cookieHeader, cookieList }, health] = await Promise.all([
+    collectFacebookCookies(cookieStoreId),
+    checkBridgeHealth(),
+  ]);
 
   if (!health.online) {
     const offlineReason = health.reason ? ` (${health.reason})` : '';
@@ -6891,8 +7573,9 @@ async function handleFacebookBridgeDownload(msg, sender) {
   // Priority 1: Local Bridge yt-dlp with Netscape Facebook cookies.txt (supports private Groups & friends-only!)
   if (fbPostUrl && health.hasYtDlp) {
     try {
+      const tuning = getSpeedTuning();
       const resp = await fetchWithTimeout(
-        `${BRIDGE_BASE_URL}/download`,
+        `${getBridgeBaseUrl()}/download`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -6901,6 +7584,10 @@ async function handleFacebookBridgeDownload(msg, sender) {
             title: cleanTitle,
             quality: msg.quality || 'best',
             referer: 'https://www.facebook.com/',
+            concurrentFragments: tuning.ytDlpFragments,
+            httpChunkSize: tuning.httpChunkSize || undefined,
+            rateLimit: tuning.rateLimit || undefined,
+            subfolder: tuning.subfolder || undefined,
             headers: {
               referer: 'https://www.facebook.com/',
               origin: 'https://www.facebook.com',
@@ -6926,6 +7613,23 @@ async function handleFacebookBridgeDownload(msg, sender) {
         tier: 'T3 yt-dlp',
         state: 'downloading',
         percent: 0,
+        retryPayload: {
+          type: 'DOWNLOAD_FACEBOOK_BRIDGE',
+          fbPostUrl,
+          fbVideoId,
+          fbHdUrl: fbDirectHd,
+          fbSdUrl: fbDirectSd,
+          fallbackVideoUrl,
+          fallbackAudioUrl,
+          pageUrl,
+          pageTitle: rawTitle,
+          userAgent: effectiveUserAgent,
+          cookieStoreId,
+          tabId,
+          frameId,
+          quality: msg.quality || 'best',
+          allowDuplicate: true,
+        },
       });
 
       await setStatusBadge(tabId, '0%', '#0EA5E9');
@@ -7027,7 +7731,7 @@ if (browser.webRequest && typeof browser.webRequest.filterResponseData === 'func
       if (activeLiveCaptures.size === 0 || !details || details.tabId < 0) return;
       const session = activeLiveCaptures.get(details.tabId);
       if (!session || session.stopping || session.mode === 'mse') return;
-      if (!details.url || details.url.startsWith(BRIDGE_BASE_URL)) return;
+      if (!details.url || details.url.startsWith(getBridgeBaseUrl())) return;
       if (isYouTubeDomain(details.url)) return;
 
       // Only clone likely media requests when MSE hook isn't already capturing decoded tracks
@@ -7252,8 +7956,9 @@ async function startLiveStreamCapture(msg, sender) {
   }
   const cleanTitle = sanitizeSegment(tabTitle, 80, 'live_capture');
 
+  const tuning = getSpeedTuning();
   const initResp = await fetchWithTimeout(
-    `${BRIDGE_BASE_URL}/remux/init`,
+    `${getBridgeBaseUrl()}/remux/init`,
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -7263,6 +7968,7 @@ async function startLiveStreamCapture(msg, sender) {
         isFmp4: false,
         isMseCapture: true,
         totalSegments: 0,
+        subfolder: tuning.subfolder || undefined,
       }),
     },
     5000
@@ -7289,7 +7995,10 @@ async function startLiveStreamCapture(msg, sender) {
     autoCompleting: false,
     netSegIndex: 0,
     stopping: false,
+    lastStatusBroadcastAt: 0,
     uploadChain: Promise.resolve(),
+    videoUploadChain: Promise.resolve(),
+    audioUploadChain: Promise.resolve(),
   };
   activeLiveCaptures.set(tabId, session);
 
@@ -7335,30 +8044,36 @@ async function handleMseCaptureChunk(msg, sender) {
   session.mode = 'mse';
   const track = msg.track === 'audio' ? 'audio' : 'video';
   const isInit = msg.isInit ? '1' : '0';
+  const chainKey = track === 'audio' ? 'audioUploadChain' : 'videoUploadChain';
 
-  session.uploadChain = session.uploadChain
+  session[chainKey] = (session[chainKey] || Promise.resolve())
     .then(async () => {
       if (session.stopping) return;
-      const resp = await fetch(
-        `${BRIDGE_BASE_URL}/remux/segment/${encodeURIComponent(session.bridgeJobId)}?track=${track}&isInit=${isInit}`,
+      const resp = await fetchWithTimeout(
+        `${getBridgeBaseUrl()}/remux/segment/${encodeURIComponent(session.bridgeJobId)}?track=${track}&isInit=${isInit}`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/octet-stream' },
           body: bytes,
-        }
+        },
+        BRIDGE_SEGMENT_TIMEOUT_MS
       );
       if (resp.ok) {
         session.totalBytes += bytes.byteLength;
-        const mb = (session.totalBytes / (1024 * 1024)).toFixed(1);
-        await setStatusBadge(tabId, `${Math.round(session.totalBytes / (1024 * 1024))}M`, '#EF4444');
-        broadcastLiveCaptureStatus(tabId, {
-          active: true,
-          state: 'recording',
-          sessionId: session.sessionId,
-          fastSeek: Boolean(session.fastSeek),
-          totalBytes: session.totalBytes,
-          mbText: `${mb} MB`,
-        });
+        const now = Date.now();
+        if (now - (session.lastStatusBroadcastAt || 0) >= 350) {
+          session.lastStatusBroadcastAt = now;
+          const mb = (session.totalBytes / (1024 * 1024)).toFixed(1);
+          await setStatusBadge(tabId, `${Math.round(session.totalBytes / (1024 * 1024))}M`, '#EF4444');
+          broadcastLiveCaptureStatus(tabId, {
+            active: true,
+            state: 'recording',
+            sessionId: session.sessionId,
+            fastSeek: Boolean(session.fastSeek),
+            totalBytes: session.totalBytes,
+            mbText: `${mb} MB`,
+          });
+        }
       }
     })
     .catch(() => {});
@@ -7389,8 +8104,12 @@ async function stopLiveStreamCapture(msg, sender) {
   await setStatusBadge(tabId, '...', '#8B5CF6');
 
   try {
-    // Wait for pending chunk uploads to flush
-    await session.uploadChain;
+    // Wait for all pending chunk uploads (offset + video + audio chains) to flush
+    await Promise.allSettled([
+      session.uploadChain || Promise.resolve(),
+      session.videoUploadChain || Promise.resolve(),
+      session.audioUploadChain || Promise.resolve(),
+    ]);
 
     if (session.totalBytes <= 0) {
       await cancelBridgeRemuxJob(session.bridgeJobId);
@@ -7406,9 +8125,9 @@ async function stopLiveStreamCapture(msg, sender) {
     }
 
     const finResp = await fetchWithTimeout(
-      `${BRIDGE_BASE_URL}/remux/finish/${encodeURIComponent(session.bridgeJobId)}`,
+      `${getBridgeBaseUrl()}/remux/finish/${encodeURIComponent(session.bridgeJobId)}`,
       { method: 'POST' },
-      60000
+      BRIDGE_FINISH_TIMEOUT_MS
     );
     const finData = await finResp.json().catch(() => ({}));
     activeLiveCaptures.delete(tabId);
@@ -7423,9 +8142,17 @@ async function stopLiveStreamCapture(msg, sender) {
       active: false,
       state: 'done',
       filename: finData.filename || '',
+      filePath: finData.filePath || finData.path || '',
+      downloadsDir: finData.downloadsDir || '',
+      fileSize: finData.fileSize || finData.bytes || 0,
       totalBytes: session.totalBytes,
     });
-    return { ok: true, filename: finData.filename || '' };
+    return {
+      ok: true,
+      filename: finData.filename || '',
+      filePath: finData.filePath || finData.path || '',
+      downloadsDir: finData.downloadsDir || '',
+    };
   } catch (err) {
     await cancelBridgeRemuxJob(session.bridgeJobId);
     activeLiveCaptures.delete(tabId);
@@ -7891,7 +8618,42 @@ browser.runtime.onMessage.addListener((message, sender) => {
 
   switch (message.type) {
     case 'CHECK_BRIDGE_HEALTH': {
-      return checkBridgeHealth();
+      return checkBridgeHealth(Boolean(message.forceRefresh));
+    }
+
+    case 'GET_SETTINGS': {
+      return loadAppSettings().then((settings) => ({
+        ok: true,
+        settings,
+        defaults: DEFAULT_SETTINGS,
+      }));
+    }
+
+    case 'SAVE_SETTINGS': {
+      return (async () => {
+        const next = normalizeSettingsPatch(message.settings || {});
+        appSettings = next;
+        try {
+          await browser.storage.local.set(next);
+        } catch (err) {
+          return { ok: false, error: (err && err.message) || 'Không thể lưu cài đặt.' };
+        }
+        return { ok: true, settings: appSettings };
+      })();
+    }
+
+    case 'CLEAR_MANAGED_HISTORY': {
+      return (async () => {
+        for (const [id, j] of managedJobs.entries()) {
+          if (j && (j.state === 'done' || j.state === 'error')) {
+            managedJobs.delete(id);
+          }
+        }
+        try {
+          await fetchWithTimeout(`${getBridgeBaseUrl()}/jobs/clear`, { method: 'POST' }, 2000);
+        } catch (_) {}
+        return { ok: true };
+      })();
     }
 
     case 'GET_LIVE_CAPTURE_STATE': {
@@ -7937,7 +8699,7 @@ browser.runtime.onMessage.addListener((message, sender) => {
         }
         // Merge live Bridge /jobs snapshot so yt-dlp / remux jobs surviving popup reopen always show up
         try {
-          const resp = await fetchWithTimeout(`${BRIDGE_BASE_URL}/jobs`, { method: 'GET', cache: 'no-store' }, 1500);
+          const resp = await fetchWithTimeout(`${getBridgeBaseUrl()}/jobs`, { method: 'GET', cache: 'no-store' }, 1500);
           if (resp.ok) {
             const data = await resp.json();
             const bridgeList = [...(data.active || []), ...(data.recent || [])];
@@ -7956,6 +8718,7 @@ browser.runtime.onMessage.addListener((message, sender) => {
                   downloadsDir: bj.downloadsDir || existing.downloadsDir || data.downloadsDir || '',
                   fileSize: bj.fileSize || existing.fileSize || 0,
                   error: bj.error || existing.error,
+                  errorCode: bj.errorCode || existing.errorCode || '',
                 });
               } else {
                 mergedMap.set(bj.id, {
@@ -7978,6 +8741,7 @@ browser.runtime.onMessage.addListener((message, sender) => {
                   downloadsDir: bj.downloadsDir || data.downloadsDir || '',
                   fileSize: bj.fileSize || 0,
                   error: bj.error || '',
+                  errorCode: bj.errorCode || '',
                   canRetry: Boolean(bj.state === 'error' && bj.url && /^https?:/i.test(bj.url)),
                   createdAt: bj.createdAt || 0,
                   updatedAt: bj.updatedAt || 0,
@@ -8003,7 +8767,10 @@ browser.runtime.onMessage.addListener((message, sender) => {
       const jobId = message.jobId || '';
       const existing = managedJobs.get(jobId);
       if (existing && existing.retryPayload) {
-        return handleBridgeDownload({ ...existing.retryPayload, allowDuplicate: true }, sender);
+        const rp = { ...existing.retryPayload, allowDuplicate: true };
+        if (rp.type === 'DOWNLOAD_TIKTOK_BRIDGE') return handleTikTokBridgeDownload(rp, sender);
+        if (rp.type === 'DOWNLOAD_FACEBOOK_BRIDGE') return handleFacebookBridgeDownload(rp, sender);
+        return handleBridgeDownload(rp, sender);
       }
       if (message.targetUrl && /^https?:/i.test(message.targetUrl)) {
         return handleBridgeDownload(
@@ -8023,7 +8790,7 @@ browser.runtime.onMessage.addListener((message, sender) => {
       const lines = Math.min(200, Math.max(10, parseInt(message.lines, 10) || 40));
       return (async () => {
         try {
-          const resp = await fetchWithTimeout(`${BRIDGE_BASE_URL}/logs?lines=${lines}`, { method: 'GET', cache: 'no-store' }, 2000);
+          const resp = await fetchWithTimeout(`${getBridgeBaseUrl()}/logs?lines=${lines}`, { method: 'GET', cache: 'no-store' }, 2000);
           if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
           return await resp.json();
         } catch (err) {
@@ -8089,6 +8856,13 @@ browser.runtime.onMessage.addListener((message, sender) => {
           }
 
           const { initMapUrl, segments } = parseMediaPlaylist(text, url);
+          // Cache parsed media playlist text briefly (5 min) so M3U8_DOWNLOAD_RANGE avoids redundant re-fetch
+          if (m3u8ParsedCache.size > 30) {
+            const oldest = m3u8ParsedCache.keys().next().value;
+            if (oldest) m3u8ParsedCache.delete(oldest);
+          }
+          m3u8ParsedCache.set(normalizeUrlKey(url), { url, text, ts: Date.now() });
+
           let totalDuration = 0;
           const durRe = /#EXTINF:(\d+(?:\.\d+)?)/gi;
           let m;
@@ -8117,6 +8891,19 @@ browser.runtime.onMessage.addListener((message, sender) => {
       })();
     }
 
+    case 'M3U8_CANCEL_DOWNLOAD': {
+      const jobId = String(message.jobId || '');
+      const active = activeM3u8Jobs.get(jobId);
+      if (active) {
+        active.cancelled = true;
+        try { active.controller.abort(); } catch (_) {}
+        if (active.bridgeJobId) cancelBridgeRemuxJob(active.bridgeJobId);
+        activeM3u8Jobs.delete(jobId);
+        return Promise.resolve({ ok: true, cancelled: true });
+      }
+      return Promise.resolve({ ok: false });
+    }
+
     case 'M3U8_DOWNLOAD_RANGE': {
       return (async () => {
         const url = message.url || '';
@@ -8126,8 +8913,15 @@ browser.runtime.onMessage.addListener((message, sender) => {
         const customOrigin = message.origin || safeOriginFromUrl(customReferer);
         const startIdx = Math.max(0, parseInt(message.startIndex, 10) || 0);
         const endIdx = parseInt(message.endIndex, 10);
-        const concurrency = Math.min(12, Math.max(1, parseInt(message.concurrency, 10) || 6));
+        const tuning = getSpeedTuning();
+        const concurrency = Math.min(24, Math.max(1, parseInt(message.concurrency, 10) || tuning.t2Max || 10));
         const customKeyHex = (message.customKeyHex || '').trim().replace(/^0x/i, '');
+        const toolJobId = String(message.jobId || `m3u8_${Date.now()}_${Math.random().toString(16).slice(2, 6)}`);
+
+        // Validate custom AES-128 key strictly instead of silently ignoring malformed input!
+        if (customKeyHex && !/^[0-9a-f]{32}$/i.test(customKeyHex)) {
+          return { ok: false, error: 'Key AES-128 tùy chọn không hợp lệ (cần đúng 32 ký tự hex).' };
+        }
 
         const health = await checkBridgeHealth();
         if (!health.online || !health.hasFfmpeg) {
@@ -8142,9 +8936,25 @@ browser.runtime.onMessage.addListener((message, sender) => {
           hasOrigin: Boolean(customOrigin || captured.hasOrigin),
         };
 
+        const controller = new AbortController();
+        const signal = controller.signal;
+        const jobEntry = { controller, bridgeJobId: '', cancelled: false };
+        activeM3u8Jobs.set(toolJobId, jobEntry);
+
+        let bridgeJobId = '';
         try {
-          const resp = await fetchInFirefoxWithCapturedHeaders(url, mergedHeaders, sourceTabId);
-          const text = await resp.text();
+          // Reuse cached playlist text if parsed within last 5 minutes (avoids re-fetching one-time signed URLs)
+          let text = '';
+          const cachedPl = m3u8ParsedCache.get(normalizeUrlKey(url));
+          if (cachedPl && cachedPl.text && Date.now() - cachedPl.ts < 5 * 60 * 1000) {
+            text = cachedPl.text;
+          } else {
+            text = await fetchInFirefoxWithCapturedHeaders(url, mergedHeaders, sourceTabId, signal, {
+              idleTimeoutMs: IDLE_SEGMENT_TIMEOUT_MS,
+              readMode: 'text',
+            });
+          }
+
           const { initMapUrl, segments: allSegments } = parseMediaPlaylist(text, url);
           const maxEnd = Number.isNaN(endIdx) ? allSegments.length - 1 : Math.min(allSegments.length - 1, endIdx);
           const selected = allSegments.slice(startIdx, maxEnd + 1);
@@ -8156,80 +8966,149 @@ browser.runtime.onMessage.addListener((message, sender) => {
           }
 
           const isFmp4 = Boolean(initMapUrl) || selected.some((s) => /\.(?:m4s|mp4)(?:$|\?)/i.test(s.url));
-          const initResp = await fetch(`${BRIDGE_BASE_URL}/remux/init`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ title, ext: 'mp4', isFmp4, totalSegments: selected.length }),
-          });
-          const initData = await initResp.json();
-          if (!initResp.ok || !initData.ok) {
-            throw new Error(initData.error || 'Khởi tạo remux thất bại');
+          const initResp = await fetchWithTimeout(
+            `${getBridgeBaseUrl()}/remux/init`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                title,
+                url,
+                tier: 'M3U8',
+                ext: 'mp4',
+                isFmp4,
+                totalSegments: selected.length,
+                subfolder: tuning.subfolder || undefined,
+              }),
+            },
+            5000,
+            signal
+          );
+          const initData = await initResp.json().catch(() => ({}));
+          if (!initResp.ok || !initData.ok || !initData.jobId) {
+            throw new Error((initData && initData.error) || 'Khởi tạo remux thất bại');
           }
-          const bridgeJobId = initData.jobId;
+          bridgeJobId = initData.jobId;
+          jobEntry.bridgeJobId = bridgeJobId;
 
           let customCryptoKey = null;
-          if (customKeyHex && /^[0-9a-f]{32}$/i.test(customKeyHex)) {
+          if (customKeyHex) {
             const keyBytes = new Uint8Array(16);
             for (let i = 0; i < 16; i++) keyBytes[i] = parseInt(customKeyHex.slice(i * 2, i * 2 + 2), 16);
             customCryptoKey = await crypto.subtle.importKey('raw', keyBytes, { name: 'AES-CBC' }, false, ['decrypt']);
           }
 
           if (initMapUrl) {
-            const initSegResp = await fetchInFirefoxWithCapturedHeaders(initMapUrl, mergedHeaders, sourceTabId);
-            await postBinaryToBridgeRemux(bridgeJobId, new Uint8Array(await initSegResp.arrayBuffer()), { index: 0, isInit: true });
+            const initBuf = await fetchInFirefoxWithCapturedHeaders(initMapUrl, mergedHeaders, sourceTabId, signal, {
+              idleTimeoutMs: IDLE_SEGMENT_TIMEOUT_MS,
+              readMode: 'arrayBuffer',
+            });
+            await postBinaryToBridgeRemux(bridgeJobId, new Uint8Array(initBuf), { index: 0, isInit: true }, signal);
           }
 
           const keyCache = new Map();
           let nextPtr = 0;
           let completed = 0;
-          const failedIndices = [];
+          let speedWindowBytes = 0;
+          let speedWindowStart = Date.now();
+          let currentSpeedText = '';
+          const failedList = [];
+
+          // Decoupled bounded upload queue so fetch workers never wait for localhost disk flush
+          const MAX_M3U8_UPLOADS = 8;
+          const activeUp = new Set();
+          const upWaiters = [];
+          let upErr = null;
+          const enqueueM3u8Upload = async (segIdx, bytes) => {
+            while (activeUp.size >= MAX_M3U8_UPLOADS) {
+              if (upErr) throw upErr;
+              if (signal.aborted) throw new Error('Đã hủy tải xuống');
+              await new Promise((r) => upWaiters.push(r));
+            }
+            if (upErr) throw upErr;
+            const p = postBinaryToBridgeRemux(bridgeJobId, bytes, { index: segIdx, isInit: false }, signal)
+              .catch((e) => { if (!upErr) upErr = e; })
+              .finally(() => {
+                activeUp.delete(p);
+                while (activeUp.size < MAX_M3U8_UPLOADS && upWaiters.length > 0) upWaiters.shift()();
+              });
+            activeUp.add(p);
+          };
 
           const getKey = async (uri) => {
             if (customCryptoKey) return customCryptoKey;
             if (keyCache.has(uri)) return keyCache.get(uri);
             const p = (async () => {
-              const kr = await fetchInFirefoxWithCapturedHeaders(uri, mergedHeaders, sourceTabId);
-              return await crypto.subtle.importKey('raw', await kr.arrayBuffer(), { name: 'AES-CBC' }, false, ['decrypt']);
+              const kBuf = await fetchInFirefoxWithCapturedHeaders(uri, mergedHeaders, sourceTabId, signal, {
+                idleTimeoutMs: IDLE_SEGMENT_TIMEOUT_MS,
+                readMode: 'arrayBuffer',
+              });
+              return await crypto.subtle.importKey('raw', kBuf, { name: 'AES-CBC' }, false, ['decrypt']);
             })();
             keyCache.set(uri, p);
+            p.catch(() => { if (keyCache.get(uri) === p) keyCache.delete(uri); });
             return p;
           };
 
+          const fetchOneSeg = async (seg, segIdx, maxRetries, syncUpload = false) => {
+            let lastErr = '';
+            for (let attempt = 0; attempt <= maxRetries; attempt++) {
+              if (signal.aborted) throw new Error('Đã hủy tải xuống');
+              try {
+                const buf = await fetchInFirefoxWithCapturedHeaders(seg.url, mergedHeaders, sourceTabId, signal, {
+                  idleTimeoutMs: IDLE_SEGMENT_TIMEOUT_MS,
+                  readMode: 'arrayBuffer',
+                  onProgressBytes: (d) => {
+                    speedWindowBytes += d;
+                    const now = Date.now();
+                    if (now - speedWindowStart >= 500) {
+                      const bps = Math.round((speedWindowBytes * 1000) / Math.max(1, now - speedWindowStart));
+                      currentSpeedText = formatSpeedBps(bps);
+                      speedWindowStart = now;
+                      speedWindowBytes = 0;
+                    }
+                  },
+                });
+                let bytes;
+                if (seg.key && seg.key.method === 'AES-128' && (seg.key.uri || customCryptoKey)) {
+                  const ck = await getKey(seg.key.uri);
+                  const iv = buildAesIv(seg.key.ivHex, seg.sequence);
+                  bytes = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-CBC', iv }, ck, buf));
+                } else {
+                  bytes = new Uint8Array(buf);
+                }
+                if (syncUpload) {
+                  await postBinaryToBridgeRemux(bridgeJobId, bytes, { index: segIdx, isInit: false }, signal);
+                } else {
+                  await enqueueM3u8Upload(segIdx, bytes);
+                }
+                return { ok: true };
+              } catch (e) {
+                if (signal.aborted) throw e;
+                lastErr = e && e.message ? e.message : 'Lỗi tải mảnh';
+                if (attempt < maxRetries) await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+              }
+            }
+            return { ok: false, error: lastErr };
+          };
+
           const workers = Array.from({ length: Math.min(concurrency, selected.length) }, async () => {
-            while (true) {
+            while (!signal.aborted) {
               const i = nextPtr++;
               if (i >= selected.length) break;
-              const seg = selected[i];
-              let ok = false;
-              let lastErr = '';
-              for (let attempt = 0; attempt <= 3; attempt++) {
-                try {
-                  const sr = await fetchInFirefoxWithCapturedHeaders(seg.url, mergedHeaders, sourceTabId);
-                  let buf = await sr.arrayBuffer();
-                  let bytes;
-                  if (seg.key && seg.key.method === 'AES-128' && (seg.key.uri || customCryptoKey)) {
-                    const ck = await getKey(seg.key.uri);
-                    const iv = buildAesIv(seg.key.ivHex, seg.sequence);
-                    bytes = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-CBC', iv }, ck, buf));
-                  } else {
-                    bytes = new Uint8Array(buf);
-                  }
-                  await postBinaryToBridgeRemux(bridgeJobId, bytes, { index: i, isInit: false });
-                  ok = true;
-                  break;
-                } catch (e) {
-                  lastErr = e && e.message ? e.message : 'Lỗi tải mảnh';
-                  if (attempt < 3) await new Promise((r) => setTimeout(r, 300 * (attempt + 1)));
-                }
+              const r = await fetchOneSeg(selected[i], i, 3, false);
+              if (!r.ok) {
+                failedList.push({ i, globalIndex: startIdx + i, seg: selected[i], error: r.error });
               }
-              if (!ok) failedIndices.push({ index: startIdx + i, error: lastErr });
               completed++;
               browser.runtime
                 .sendMessage({
                   type: 'M3U8_TOOL_PROGRESS',
+                  jobId: toolJobId,
                   completed,
                   total: selected.length,
-                  failedCount: failedIndices.length,
+                  failedCount: failedList.length,
+                  speedText: currentSpeedText,
                   state: 'downloading',
                 })
                 .catch(() => {});
@@ -8237,26 +9116,83 @@ browser.runtime.onMessage.addListener((message, sender) => {
           });
 
           await Promise.all(workers);
+          if (signal.aborted) throw new Error('Đã hủy tải xuống');
 
-          if (failedIndices.length === selected.length) {
+          // Rescue pass for failed segments (up to 2 sequential retries before giving up)
+          const stillFailed = [];
+          if (failedList.length > 0 && failedList.length < selected.length) {
+            browser.runtime
+              .sendMessage({
+                type: 'M3U8_TOOL_PROGRESS',
+                jobId: toolJobId,
+                completed,
+                total: selected.length,
+                failedCount: failedList.length,
+                state: 'rescuing',
+              })
+              .catch(() => {});
+            for (const fItem of failedList) {
+              if (signal.aborted) throw new Error('Đã hủy tải xuống');
+              await new Promise((r) => setTimeout(r, 800));
+              const r2 = await fetchOneSeg(fItem.seg, fItem.i, 1, true);
+              if (!r2.ok) {
+                stillFailed.push({ index: fItem.globalIndex, error: r2.error || fItem.error });
+              }
+            }
+          } else {
+            for (const fItem of failedList) {
+              stillFailed.push({ index: fItem.globalIndex, error: fItem.error });
+            }
+          }
+
+          while (activeUp.size > 0) {
+            await Promise.allSettled(Array.from(activeUp));
+          }
+          if (upErr) throw upErr;
+
+          if (stillFailed.length === selected.length) {
             await cancelBridgeRemuxJob(bridgeJobId);
+            bridgeJobId = '';
             return {
               ok: false,
-              error: `Tất cả ${selected.length} phân đoạn đều lỗi (${failedIndices[0].error}). Hãy thử chế độ REC (Tua nhanh đệm)!`,
-              failedIndices,
+              error: `Tất cả ${selected.length} phân đoạn đều lỗi (${stillFailed[0].error}). Hãy thử chế độ REC (Tua nhanh đệm)!`,
+              failedIndices: stillFailed,
             };
           }
 
-          browser.runtime.sendMessage({ type: 'M3U8_TOOL_PROGRESS', state: 'merging', completed, total: selected.length }).catch(() => {});
-          const finResp = await fetch(`${BRIDGE_BASE_URL}/remux/finish/${encodeURIComponent(bridgeJobId)}`, { method: 'POST' });
-          const finData = await finResp.json();
+          browser.runtime.sendMessage({ type: 'M3U8_TOOL_PROGRESS', jobId: toolJobId, state: 'merging', completed, total: selected.length }).catch(() => {});
+          const finResp = await fetchWithTimeout(
+            `${getBridgeBaseUrl()}/remux/finish/${encodeURIComponent(bridgeJobId)}`,
+            { method: 'POST' },
+            BRIDGE_FINISH_TIMEOUT_MS,
+            signal
+          );
+          const finData = await finResp.json().catch(() => ({}));
           if (!finResp.ok || !finData.ok) {
-            throw new Error(finData.error || 'FFmpeg ghép thất bại');
+            throw new Error((finData && finData.error) || 'FFmpeg ghép thất bại');
           }
-          browser.runtime.sendMessage({ type: 'M3U8_TOOL_PROGRESS', state: 'done', filename: finData.filename }).catch(() => {});
-          return { ok: true, filename: finData.filename, failedCount: failedIndices.length };
+          bridgeJobId = '';
+          browser.runtime.sendMessage({
+            type: 'M3U8_TOOL_PROGRESS',
+            jobId: toolJobId,
+            state: 'done',
+            filename: finData.filename,
+            filePath: finData.filePath || finData.path || '',
+          }).catch(() => {});
+          return {
+            ok: true,
+            filename: finData.filename,
+            filePath: finData.filePath || finData.path || '',
+            downloadsDir: finData.downloadsDir || '',
+            failedCount: stillFailed.length,
+          };
         } catch (err) {
+          if (bridgeJobId) {
+            await cancelBridgeRemuxJob(bridgeJobId);
+          }
           return { ok: false, error: err && err.message ? err.message : 'Tải M3U8 thất bại.' };
+        } finally {
+          activeM3u8Jobs.delete(toolJobId);
         }
       })();
     }
@@ -8279,24 +9215,86 @@ browser.runtime.onMessage.addListener((message, sender) => {
 
     case 'OPEN_BRIDGE_FOLDER': {
       return (async () => {
+        const filePath = typeof message.filePath === 'string' ? message.filePath.trim() : '';
+        const filename = typeof message.filename === 'string' ? message.filename.trim() : '';
+        const downloadId =
+          typeof message.downloadId === 'number' && Number.isFinite(message.downloadId) && message.downloadId >= 0
+            ? message.downloadId
+            : null;
+
+        const openViaFirefoxDownloads = async () => {
+          if (!browser.downloads) return null;
+          // 1. Direct downloadId -> opens OS Explorer & highlights exact file!
+          if (downloadId !== null && typeof browser.downloads.show === 'function') {
+            try {
+              await browser.downloads.show(downloadId);
+              return { ok: true, via: 'firefox-show', downloadId };
+            } catch (_) {}
+          }
+          // 2. Search recent browser downloads by basename -> opens Explorer & highlights exact file!
+          if (filename && typeof browser.downloads.search === 'function' && typeof browser.downloads.show === 'function') {
+            try {
+              const baseName = filename.replace(/\\/g, '/').split('/').pop().toLowerCase();
+              if (baseName) {
+                const items = await browser.downloads.search({ orderBy: ['-startTime'], limit: 30 });
+                const match = Array.isArray(items)
+                  ? items.find((it) => {
+                      if (!it || !it.filename) return false;
+                      const itBase = String(it.filename).replace(/\\/g, '/').split('/').pop().toLowerCase();
+                      return itBase === baseName || itBase.includes(baseName);
+                    })
+                  : null;
+                if (match && typeof match.id === 'number') {
+                  await browser.downloads.show(match.id);
+                  return { ok: true, via: 'firefox-search', downloadId: match.id };
+                }
+              }
+            } catch (_) {}
+          }
+          // 3. Fallback: open Firefox's default Downloads folder directly
+          if (typeof browser.downloads.showDefaultFolder === 'function') {
+            try {
+              browser.downloads.showDefaultFolder();
+              return { ok: true, via: 'firefox-default-folder' };
+            } catch (_) {}
+          }
+          return null;
+        };
+
+        // Fast path: if file was saved directly by Firefox (downloadId present, no Bridge filePath), open immediately!
+        if (downloadId !== null && !filePath) {
+          const fxDirect = await openViaFirefoxDownloads();
+          if (fxDirect && fxDirect.ok) return fxDirect;
+        }
+
+        // Primary path: try Local Companion Bridge /open-folder (supports exact explorer.exe /select,"<path>")
+        let bridgeErr = '';
         try {
           const resp = await fetchWithTimeout(
-            `${BRIDGE_BASE_URL}/open-folder`,
+            `${getBridgeBaseUrl()}/open-folder`,
             {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                filePath: message.filePath || '',
-                filename: message.filename || '',
-              }),
+              body: JSON.stringify({ filePath, filename }),
             },
-            4000
+            2000
           );
           const data = await resp.json().catch(() => ({}));
-          return { ok: Boolean(resp.ok && data.ok), ...data };
+          if (resp.ok && data.ok) {
+            return { ok: true, via: 'bridge', ...data };
+          }
+          bridgeErr = (data && data.error) || `HTTP ${resp.status}`;
         } catch (err) {
-          return { ok: false, error: (err && err.message) || 'Bridge chưa chạy.' };
+          bridgeErr = (err && err.message) || 'Bridge chưa chạy.';
         }
+
+        // Offline / Bridge-error fallback: use Firefox native downloads API so "Mở thư mục" NEVER fails!
+        const fxFallback = await openViaFirefoxDownloads();
+        if (fxFallback && fxFallback.ok) {
+          return fxFallback;
+        }
+
+        return { ok: false, error: bridgeErr || 'Không thể mở thư mục Downloads.' };
       })();
     }
 
@@ -8304,13 +9302,13 @@ browser.runtime.onMessage.addListener((message, sender) => {
       return (async () => {
         try {
           const resp = await fetchWithTimeout(
-            `${BRIDGE_BASE_URL}/update-ytdlp`,
+            `${getBridgeBaseUrl()}/update-ytdlp`,
             { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' },
             95000
           );
           const data = await resp.json().catch(() => ({}));
           if (resp.ok && data.ok) {
-            bridgeHealthCache = { online: true, hasYtDlp: true, hasFfmpeg: true, checkedAt: 0 };
+            bridgeHealthCache = null;
           }
           return { ok: Boolean(resp.ok && data.ok), ...data };
         } catch (err) {

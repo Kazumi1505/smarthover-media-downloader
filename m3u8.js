@@ -9,6 +9,8 @@ let sourceTabId = parseInt(params.get('tabId') || '-1', 10);
 if (Number.isNaN(sourceTabId)) sourceTabId = -1;
 
 let currentMediaData = null;
+let activeM3u8JobId = '';
+let lastSavedFile = { filePath: '', filename: '' };
 
 const els = {
   bridgePill: document.getElementById('bridgePill'),
@@ -28,6 +30,8 @@ const els = {
   progressBar: document.getElementById('progressBar'),
   progressText: document.getElementById('progressText'),
   downloadBtn: document.getElementById('downloadBtn'),
+  cancelBtn: document.getElementById('cancelBtn'),
+  openFolderBtn: document.getElementById('openFolderBtn'),
   segPreview: document.getElementById('segPreview'),
 };
 
@@ -179,22 +183,31 @@ async function startRangeDownload() {
   if (!currentMediaData) return;
   const startIndex = Math.max(0, (parseInt(els.startIdx.value, 10) || 1) - 1);
   const endIndex = Math.max(startIndex, (parseInt(els.endIdx.value, 10) || currentMediaData.segmentCount) - 1);
+  const jobId = `m3u8_${Date.now()}_${Math.random().toString(16).slice(2, 7)}`;
+  activeM3u8JobId = jobId;
+  lastSavedFile = { filePath: '', filename: '' };
 
   els.downloadBtn.disabled = true;
+  if (els.cancelBtn) {
+    els.cancelBtn.classList.remove('hidden');
+    els.cancelBtn.disabled = false;
+  }
+  if (els.openFolderBtn) els.openFolderBtn.classList.add('hidden');
   els.progressBar.style.width = '0%';
   els.progressText.textContent = 'Đang bắt đầu...';
-  showStatus(`Đang tải ${endIndex - startIndex + 1} phân đoạn bằng Firefox rồi ghép MP4 qua Local Bridge...`);
+  showStatus(`Đang tải ${endIndex - startIndex + 1} phân đoạn bằng Firefox (${els.concurrency.value} luồng) rồi ghép MP4 qua Local Bridge...`);
 
   try {
     const res = await browser.runtime.sendMessage({
       type: 'M3U8_DOWNLOAD_RANGE',
+      jobId,
       url: currentMediaData.url,
       sourceTabId,
       title: els.outTitle.value.trim() || 'm3u8_video',
       referer: els.reqReferer.value.trim(),
       startIndex,
       endIndex,
-      concurrency: parseInt(els.concurrency.value, 10) || 6,
+      concurrency: parseInt(els.concurrency.value, 10) || 12,
       customKeyHex: els.customKeyHex.value.trim(),
     });
 
@@ -202,21 +215,29 @@ async function startRangeDownload() {
       els.progressBar.style.width = '100%';
       const warnText = res.failedCount > 0 ? ` (bỏ qua ${res.failedCount} mảnh lỗi)` : '';
       els.progressText.textContent = `Hoàn tất: ${res.filename}`;
+      lastSavedFile = { filePath: res.filePath || '', filename: res.filename || '' };
+      if (els.openFolderBtn) els.openFolderBtn.classList.remove('hidden');
       showStatus(`Đã lưu MP4 vào thư mục Downloads: ${res.filename}${warnText}`, 'success');
     } else {
       showStatus((res && res.error) || 'Tải M3U8 thất bại.', 'error');
     }
   } finally {
+    if (activeM3u8JobId === jobId) activeM3u8JobId = '';
     els.downloadBtn.disabled = false;
+    if (els.cancelBtn) els.cancelBtn.classList.add('hidden');
   }
 }
 
 browser.runtime.onMessage.addListener((msg) => {
   if (!msg || msg.type !== 'M3U8_TOOL_PROGRESS') return;
+  if (msg.jobId && activeM3u8JobId && msg.jobId !== activeM3u8JobId) return;
   if (msg.state === 'downloading' && msg.total > 0) {
     const pct = Math.min(99, Math.round((msg.completed / msg.total) * 100));
+    const spd = msg.speedText ? ` • ${msg.speedText}` : '';
     els.progressBar.style.width = `${pct}%`;
-    els.progressText.textContent = `${msg.completed}/${msg.total} mảnh (${pct}%)${msg.failedCount ? ` • ${msg.failedCount} lỗi` : ''}`;
+    els.progressText.textContent = `${msg.completed}/${msg.total} mảnh (${pct}%)${spd}${msg.failedCount ? ` • ${msg.failedCount} lỗi` : ''}`;
+  } else if (msg.state === 'rescuing') {
+    els.progressText.textContent = `Đang chạy vòng cứu hộ ${msg.failedCount || 1} mảnh lỗi...`;
   } else if (msg.state === 'merging') {
     els.progressBar.style.width = '99%';
     els.progressText.textContent = 'Đang ghép MP4 bằng FFmpeg...';
@@ -225,9 +246,40 @@ browser.runtime.onMessage.addListener((msg) => {
 
 els.parseBtn.addEventListener('click', () => parsePlaylist());
 els.downloadBtn.addEventListener('click', () => startRangeDownload());
+if (els.cancelBtn) {
+  els.cancelBtn.addEventListener('click', async () => {
+    if (!activeM3u8JobId) return;
+    els.cancelBtn.disabled = true;
+    await browser.runtime.sendMessage({ type: 'M3U8_CANCEL_DOWNLOAD', jobId: activeM3u8JobId }).catch(() => {});
+    showStatus('Đã hủy tác vụ tải M3U8.', 'error');
+  });
+}
+if (els.openFolderBtn) {
+  els.openFolderBtn.addEventListener('click', async () => {
+    await browser.runtime.sendMessage({
+      type: 'OPEN_BRIDGE_FOLDER',
+      filePath: lastSavedFile.filePath,
+      filename: lastSavedFile.filename,
+    }).catch(() => {});
+  });
+}
+window.addEventListener('beforeunload', () => {
+  if (activeM3u8JobId) {
+    browser.runtime.sendMessage({ type: 'M3U8_CANCEL_DOWNLOAD', jobId: activeM3u8JobId }).catch(() => {});
+  }
+});
 
-// Boot from query parameters passed by Popup
+// Boot from query parameters passed by Popup & sync concurrency from Settings
 (async () => {
+  try {
+    const st = await browser.runtime.sendMessage({ type: 'GET_SETTINGS' });
+    if (st && st.ok && st.settings && st.settings.hlsConcurrency) {
+      const targetVal = Number(st.settings.hlsConcurrency);
+      const opts = Array.from(els.concurrency.options).map((o) => Number(o.value));
+      const nearest = opts.reduce((a, b) => (Math.abs(b - targetVal) < Math.abs(a - targetVal) ? b : a), 12);
+      els.concurrency.value = String(nearest);
+    }
+  } catch (_) {}
   await checkBridge();
   const initUrl = params.get('url') || '';
   const initTitle = params.get('title') || '';
